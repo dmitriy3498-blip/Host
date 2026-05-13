@@ -1,0 +1,4 @@
+aiogram==3.21
+matplotlib
+numpy
+psutil
