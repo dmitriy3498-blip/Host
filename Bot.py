@@ -35,19 +35,19 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Константы
-TOKEN = "8498245797:AAH_eeDMYqd2rMTffZkGC4Hok3dWXd9SEXM"  # ← ваш токен
+TOKEN = os.environ["A"] # ← ваш токен
 
 
 BASE_DIR = Path("user_dirs").absolute()
 DB_FILE = "users.db"
 
 MAX_PROCESSES = 1               # ← только 1 скрипт одновременно
-MAX_STORAGE = 1000 * 1024 * 1024  # ← 50 МБ на пользователя
+MAX_STORAGE = 100000 * 1024 * 1024  # ← 50 МБ на пользователя
 CAPTCHA_LENGTH = 8
 PROTECTED_LIBS = {'pip', 'setuptools', 'wheel', 'packaging'}
 
-CPU_LIMIT_PERCENT = 97  # Лимит CPU 20%
-RAM_LIMIT_BYTES = 1000 * 1024 * 1024  # Лимит RAM 100 МБ
+CPU_LIMIT_PERCENT = 100  # Лимит CPU 20%
+RAM_LIMIT_BYTES = 100000 * 1024 * 1024  # Лимит RAM 100 МБ
 
 # Инициализация БД
 conn = sqlite3.connect(DB_FILE)
