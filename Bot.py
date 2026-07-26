@@ -1,4 +1,5 @@
 
+
 import asyncio
 import html
 import logging
@@ -453,7 +454,7 @@ class _Blocker(importlib.abc.MetaPathFinder):
         return None
 sys.meta_path.insert(0, _Blocker())
 
-_target = os.path.join(ALLOWED, {script_base!r})
+_target = os.path.join(ALLOWED, __SCRIPT_BASE__)
 runpy.run_path(_target, run_name="__main__")
 '''
 
@@ -504,7 +505,7 @@ async def run_script(user_id: int, script_name: str) -> bool:
 
     rel = str(script_path.relative_to(files_dir))
     log_path = get_logs_dir(user_id) / f"{sanitize_filename(script_name)}.log"
-    wrapper_code = WRAPPER_TEMPLATE.format(script_base=rel)
+    wrapper_code = WRAPPER_TEMPLATE.replace("__SCRIPT_BASE__", repr(rel))
 
     venv_dir = get_venv_dir_path(user_id)
     bindir = "Scripts" if platform.system() == "Windows" else "bin"
@@ -563,7 +564,7 @@ async def restart_all_scripts() -> None:
     user_ids = [row[0] for row in cursor.fetchall()]
     for user_id in user_ids:
         for script_name in list(get_running_processes(user_id)):
-            remove_process(user_id, script_name)  # чистим старые PID
+            remove_process(user_id, script_name)  # ��истим старые PID
             try:
                 if await run_script(user_id, script_name):
                     logger.info("Restarted %s for %s", script_name, user_id)
