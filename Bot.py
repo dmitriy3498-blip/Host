@@ -46,7 +46,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Конфигурация ───────────────────────────────────
-TOKEN = os.environ.get("BOT_TOKEN") or os.environ["A"]
+TOKEN = os.environ["A"]
 
 BASE_DIR = Path("user_dirs").absolute()
 DB_FILE = "users.db"
