@@ -1,25 +1,45 @@
-#l
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Telegram бот-хостинг (версия с Docker-in-Docker).
+
+Вместо venv каждый пользовательский скрипт запускается в ОТДЕЛЬНОМ Docker-
+контейнере. Сам бот запускается внутри Docker с --privileged, поднимает
+собственный dockerd (Docker-in-Docker) и управляет дочерними контейнерами.
+
+Как запускать (пример):
+    # в Dockerfile: FROM docker:dind, установить python3 + aiogram + скопировать этот файл
+    docker run --privileged -e BOT_TOKEN=<токен> \
+        -v dind-storage:/var/lib/docker your-image
+
+Безопасность: каждый контейнер — это настоящая изоляция ядра с лимитами
+--memory / --cpus / --pids-limit, --cap-drop ALL, --security-opt no-new-privileges.
+Файлы пользователя монтируются в /data, библиотеки — в /data/.libs (PYTHONPATH).
+Токен бота в контейнеры НЕ передаётся.
+Токен берётся из переменной окружения BOT_TOKEN (или A).
+"""
+
 import asyncio
+import hashlib
 import html
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
-import sys
-import platform
 import zipfile
-from datetime import date
 from pathlib import Path
 import sqlite3
-from typing import Dict, List
+from typing import Dict, List, Optional
 
-import numpy as np
-import matplotlib.pyplot as plt
 import random
 import string
 
-import psutil  # For CPU/RAM monitoring
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -27,300 +47,314 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Document, Message, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
+from aiogram.types import (
+    CallbackQuery,
+    Message,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    FSInputFile,
+)
 from aiogram.exceptions import TelegramBadRequest
 
-# Логирование
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
 logger = logging.getLogger(__name__)
 
-# Константы
-TOKEN = os.environ["A"] # ← ваш токен
-
+# ── Конфигурация ───────────────────────────────────
+TOKEN = os.environ.get("BOT_TOKEN") or os.environ["A"]
 
 BASE_DIR = Path("user_dirs").absolute()
 DB_FILE = "users.db"
 
-MAX_PROCESSES = 1               # ← только 1 скрипт одновременно
-MAX_STORAGE = 100000 * 1024 * 1024  # ← 50 МБ на пользователя
+DOCKER_IMAGE = os.environ.get("USER_IMAGE", "python:3.12-slim")
+CONTAINER_MEM = os.environ.get("USER_MEM", "256m")
+CONTAINER_CPUS = os.environ.get("USER_CPUS", "0.5")
+CONTAINER_PIDS = int(os.environ.get("USER_PIDS", "128"))
+
+MAX_PROCESSES = 1                      # одновременно запущенных скриптов на юзера
+MAX_FILE_STORAGE = 100 * 1024 * 1024   # лимит пользовательских файлов
+MAX_LIB_STORAGE = 500 * 1024 * 1024    # лимит на установленные библиотеки
 CAPTCHA_LENGTH = 8
-PROTECTED_LIBS = {'pip', 'setuptools', 'wheel', 'packaging'}
+PROTECTED_LIBS = {"pip", "setuptools", "wheel", "packaging"}
 
-CPU_LIMIT_PERCENT = 100  # Лимит CPU 20%
-RAM_LIMIT_BYTES = 100000 * 1024 * 1024  # Лимит RAM 100 МБ
+LIBS_MOUNT = "/data/.libs"
 
-# Инициализация БД
-conn = sqlite3.connect(DB_FILE)
+PKG_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._+\-]*(\[[A-Za-z0-9,._\-]+\])?"
+    r"([<>=!~]=?[0-9A-Za-z._*+\-]+)*"
+)
+
+
+def human_size(n: float) -> str:
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024:
+            return f"{n:.0f} {unit}"
+        n /= 1024
+    return f"{n:.0f} ТБ"
+
+
+MAX_FILE_STORAGE_H = human_size(MAX_FILE_STORAGE)
+MAX_LIB_STORAGE_H = human_size(MAX_LIB_STORAGE)
+
+# ── База данных ────────────────────────────────
+conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+conn.execute("PRAGMA journal_mode=WAL")
 cursor = conn.cursor()
-cursor.execute('''
-CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER PRIMARY KEY,
-    last_checkin DATE
+cursor.execute(
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        verified INTEGER NOT NULL DEFAULT 0
+    )
+    """
 )
-''')
-cursor.execute('''
-CREATE TABLE IF NOT EXISTS processes (
-    user_id INTEGER,
-    process_id INTEGER,
-    script_name TEXT,
-    PRIMARY KEY (user_id, process_id)
+cursor.execute(
+    """
+    CREATE TABLE IF NOT EXISTS processes (
+        user_id INTEGER,
+        container TEXT,
+        script_name TEXT,
+        PRIMARY KEY (user_id, script_name)
+    )
+    """
 )
-''')
-# Миграция: добавляем столбец last_checkin если его нет
-try:
-    cursor.execute("ALTER TABLE users ADD COLUMN last_checkin DATE")
-    conn.commit()
-except sqlite3.OperationalError:
-    pass  # столбец уже существует
 conn.commit()
 
-# Состояния
+
 class Form(StatesGroup):
     captcha = State()
     upload_file = State()
-    delete_file = State()
-    run_script = State()
-    stop_script = State()
-    install_lib = State()
-    delete_lib = State()
     create_folder = State()
+    install_lib = State()
 
-# ────────────────────────────────────────────────
-# Хелперы
-# ────────────────────────────────────────────────
 
+_file_cache: Dict[int, List[str]] = {}
+_lib_cache: Dict[int, List[str]] = {}
+_run_cache: Dict[int, List[str]] = {}
+
+
+# ── Каталоги ────────────────────────────────
 def get_user_dir(user_id: int) -> Path:
     d = BASE_DIR / str(user_id)
     d.mkdir(parents=True, exist_ok=True)
     return d.absolute()
 
-async def get_venv_dir(user_id: int) -> Path:
-    user_dir = get_user_dir(user_id)
-    venv_dir = user_dir / "venv"
-    venv_dir.mkdir(parents=True, exist_ok=True)
-    
-    python_path = get_python_path(venv_dir)
-    if python_path is None:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "venv", str(venv_dir)
-        )
-        await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError("Не удалось создать виртуальное окружение")
-        python_path = get_python_path(venv_dir)
-        if python_path is None:
-            raise RuntimeError("python не найден после создания venv")
 
-    # Убедимся, что pip установлен
-    pip_path = get_pip_path(venv_dir)
-    if pip_path is None:
-        proc = await asyncio.create_subprocess_exec(
-            str(python_path), "-m", "ensurepip",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL
-        )
-        await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError("Failed to install pip with ensurepip")
-        pip_path = get_pip_path(venv_dir)
-        if pip_path is None:
-            raise RuntimeError("Pip still not found after ensurepip")
+def get_logs_dir(user_id: int) -> Path:
+    d = get_user_dir(user_id) / "logs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d.absolute()
 
-    # Обновляем pip и сопутствующие
-    await asyncio.create_subprocess_exec(
-        str(pip_path), "install", "--upgrade", "pip", "setuptools", "wheel",
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-    )
-    
-    return venv_dir.absolute()
 
-def get_python_path(venv_dir: Path) -> Path | None:
-    if platform.system() == "Windows":
-        p = venv_dir / "Scripts" / "python.exe"
-        return p if p.exists() else None
-    else:
-        for name in ["python", "python3"]:
-            p = venv_dir / "bin" / name
-            if p.exists():
-                return p
+def get_libs_dir(user_id: int) -> Path:
+    d = get_user_dir(user_id) / ".libs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d.absolute()
+
+
+RESERVED_TOP = (".libs", "logs")
+
+
+def resolve_in(base: Path, rel: str) -> Optional[Path]:
+    base = base.resolve()
+    try:
+        target = (base / rel).resolve()
+    except Exception:
+        return None
+    if target == base or str(target).startswith(str(base) + os.sep):
+        return target
     return None
 
-def get_pip_path(venv_dir: Path) -> Path | None:
-    if platform.system() == "Windows":
-        p = venv_dir / "Scripts" / "pip.exe"
-        return p if p.exists() else None
-    else:
-        for name in ["pip", "pip3"]:
-            p = venv_dir / "bin" / name
-            if p.exists():
-                return p
-    return None
 
-async def get_python_exec(user_id: int) -> str:
-    venv_dir = await get_venv_dir(user_id)
-    path = get_python_path(venv_dir)
-    if path is None:
-        raise RuntimeError("Python not found")
-    return str(path.absolute())
+def _is_reserved(user_dir: Path, path: Path) -> bool:
+    try:
+        return path.relative_to(user_dir).parts[0] in RESERVED_TOP
+    except (ValueError, IndexError):
+        return False
 
-async def get_pip_exec(user_id: int) -> str:
-    venv_dir = await get_venv_dir(user_id)
-    path = get_pip_path(venv_dir)
-    if path is None:
-        raise RuntimeError("Pip not found")
-    return str(path.absolute())
 
-def get_user_dir_size(user_id: int) -> int:
+def dir_size(path: Path) -> int:
     total = 0
-    for path in get_user_dir(user_id).rglob("*"):
-        if path.is_file():
-            total += path.stat().st_size
+    if not path.exists():
+        return 0
+    for p in path.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                total += p.stat().st_size
+        except OSError:
+            pass
     return total
 
+
+def get_files_size(user_id: int) -> int:
+    fd = get_user_dir(user_id)
+    total = 0
+    for p in fd.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink() and not _is_reserved(fd, p):
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def get_libs_size(user_id: int) -> int:
+    return dir_size(get_libs_dir(user_id))
+
+
 def list_files(user_id: int) -> List[str]:
-    user_dir = get_user_dir(user_id)
-    return [
-        str(p.relative_to(user_dir))
-        for p in user_dir.rglob("*")
-        if p.is_file() and not str(p.relative_to(user_dir)).startswith(("venv/", "logs/"))
-    ]
+    fd = get_user_dir(user_id)
+    out = []
+    for p in fd.rglob("*"):
+        if p.is_file() and not _is_reserved(fd, p):
+            out.append(str(p.relative_to(fd)))
+    return sorted(out)
 
-def delete_file(user_id: int, rel_path: str):
-    (get_user_dir(user_id) / rel_path).unlink(missing_ok=True)
 
-def delete_all_user_files(user_id: int):
-    user_dir = get_user_dir(user_id)
-    for item in user_dir.iterdir():
-        if item.name not in ("venv", "logs"):
-            if item.is_dir():
-                shutil.rmtree(item, ignore_errors=True)
-            else:
-                item.unlink(missing_ok=True)
+def delete_file(user_id: int, rel_path: str) -> None:
+    fd = get_user_dir(user_id)
+    t = resolve_in(fd, rel_path)
+    if t and t.is_file() and not _is_reserved(fd, t):
+        t.unlink(missing_ok=True)
 
-def get_running_processes(user_id: int) -> Dict[str, int]:
-    cursor.execute("SELECT script_name, process_id FROM processes WHERE user_id = ?", (user_id,))
+
+def delete_all_user_files(user_id: int) -> None:
+    fd = get_user_dir(user_id)
+    for item in fd.iterdir():
+        if item.name in RESERVED_TOP:
+            continue
+        if item.is_dir():
+            shutil.rmtree(item, ignore_errors=True)
+        else:
+            item.unlink(missing_ok=True)
+
+
+# ── Процессы (DB) ───────────────────────────
+def get_running_processes(user_id: int) -> Dict[str, str]:
+    cursor.execute(
+        "SELECT script_name, container FROM processes WHERE user_id = ?",
+        (user_id,),
+    )
     return {row[0]: row[1] for row in cursor.fetchall()}
 
-def add_process(user_id: int, script_name: str, pid: int):
-    cursor.execute("INSERT OR REPLACE INTO processes VALUES (?,?,?)", (user_id, pid, script_name))
+
+def add_process(user_id: int, script_name: str, container: str) -> None:
+    cursor.execute(
+        "INSERT OR REPLACE INTO processes (user_id, container, script_name) "
+        "VALUES (?,?,?)",
+        (user_id, container, script_name),
+    )
     conn.commit()
 
-def remove_process(user_id: int, script_name: str):
-    cursor.execute("DELETE FROM processes WHERE user_id = ? AND script_name = ?", (user_id, script_name))
+
+def remove_process(user_id: int, script_name: str) -> None:
+    cursor.execute(
+        "DELETE FROM processes WHERE user_id = ? AND script_name = ?",
+        (user_id, script_name),
+    )
     conn.commit()
+
 
 def sanitize_filename(name: str) -> str:
-    return re.sub(r'[\\/:*?"<>|]', '_', name)
+    return re.sub(r'[\\/:*?"<>|]', "_", name)
 
-def get_last_checkin(user_id: int) -> date | None:
-    cursor.execute("SELECT last_checkin FROM users WHERE user_id = ?", (user_id,))
+
+def container_name(user_id: int, script_name: str) -> str:
+    h = hashlib.sha1(script_name.encode("utf-8")).hexdigest()[:12]
+    return f"us_{user_id}_{h}"
+
+
+def is_verified(user_id: int) -> bool:
+    cursor.execute("SELECT verified FROM users WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
-    if row and row[0]:
-        return date.fromisoformat(row[0])
-    return None
+    return bool(row and row[0])
 
-def update_last_checkin(user_id: int):
-    cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-    today = date.today().isoformat()
-    cursor.execute("UPDATE users SET last_checkin = ? WHERE user_id = ?", (today, user_id))
+
+def set_verified(user_id: int) -> None:
+    cursor.execute(
+        "INSERT INTO users (user_id, verified) VALUES (?, 1) "
+        "ON CONFLICT(user_id) DO UPDATE SET verified = 1",
+        (user_id,),
+    )
     conn.commit()
 
-async def check_daily_checkin(user_id: int) -> bool:
-    last = get_last_checkin(user_id)
-    if last is None or last < date.today():
+
+def _pkg_base(name: str) -> str:
+    return re.split(r"[<>=!~\[]", name, 1)[0].strip()
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", _pkg_base(name)).lower()
+
+
+def _valid_pkg(name: str) -> bool:
+    if not name or name[0] == "-":
         return False
-    return True
+    return PKG_RE.fullmatch(name) is not None
 
-async def stop_all_scripts(user_id: int):
-    processes = get_running_processes(user_id)
-    for script_name in list(processes):
-        await stop_script(user_id, script_name)
 
-async def monitor_process(pid: int, user_id: int):
-    try:
-        p = psutil.Process(pid)
-        while psutil.pid_exists(pid):
-            cpu = p.cpu_percent(interval=0.1)
-            mem = p.memory_info().rss
-            if cpu > CPU_LIMIT_PERCENT or mem > RAM_LIMIT_BYTES:
-                logger.warning(f"Process {pid} for {user_id} exceeded limits: CPU {cpu}%, RAM {mem/1024/1024} MB")
-                p.kill()
-                break
-            await asyncio.sleep(1)
-    except psutil.NoSuchProcess:
-        pass
-    except Exception as e:
-        logger.error(f"Monitor error for {pid}: {e}")
-    finally:
-        # Remove the process from DB after it ends (normally or killed)
-        processes = get_running_processes(user_id)
-        script_name = next((script for script, proc_pid in processes.items() if proc_pid == pid), None)
-        if script_name:
-            remove_process(user_id, script_name)
-            logger.info(f"Removed completed/terminated process {pid} for {user_id} ({script_name})")
+# ── Docker ──────────────────────────────────
+async def _docker(*args: str) -> tuple:
+    proc = await asyncio.create_subprocess_exec(
+        "docker", *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    out, _ = await proc.communicate()
+    return proc.returncode, out.decode(errors="replace")
 
-def get_wrapper_code(script_base: str) -> str:
-    return f"""
-import os
-import builtins
-import shutil
-import subprocess
-import runpy
 
-allowed_dir = os.environ['ALLOWED_DIR']
+async def ensure_docker() -> None:
+    if not shutil.which("docker"):
+        raise RuntimeError("docker CLI не найден")
+    started = False
+    for _ in range(60):
+        rc, _out = await _docker("info")
+        if rc == 0:
+            break
+        if not started and shutil.which("dockerd"):
+            logger.info("Запуск dockerd (Docker-in-Docker)...")
+            try:
+                subprocess.Popen(
+                    ["dockerd"],
+                    stdout=open("/tmp/dockerd.log", "ab"),
+                    stderr=subprocess.STDOUT,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Не удалось запустить dockerd: %s", e)
+            started = True
+        await asyncio.sleep(2)
+    else:
+        raise RuntimeError(
+            "Docker daemon недоступен (запускайте контейнер с --privileged)"
+        )
+    logger.info("Скачивание базового образа %s...", DOCKER_IMAGE)
+    rc, out = await _docker("pull", DOCKER_IMAGE)
+    if rc != 0:
+        logger.warning("Не удалось скачать образ: %s", out[:500])
 
-def restrict_file_op(func):
-    def wrapper(*args, **kwargs):
-        paths = []
-        if args:
-            paths.append(args[0])
-        if len(args) > 1:
-            paths.append(args[1])
-        for p in paths:
-            if isinstance(p, (str, bytes, os.PathLike)):
-                abs_p = os.path.abspath(os.fspath(p))
-                if not abs_p.startswith(allowed_dir):
-                    raise PermissionError(f"Access denied to {{p}}")
-        return func(*args, **kwargs)
-    return wrapper
 
-# Patch builtins.open
-builtins.open = restrict_file_op(builtins.open)
+async def prune_dead(user_id: int) -> None:
+    rc, out = await _docker("ps", "--format", "{{.Names}}")
+    alive = set(out.split()) if rc == 0 else set()
+    for script, cname in list(get_running_processes(user_id).items()):
+        if cname not in alive:
+            remove_process(user_id, script)
 
-# os functions
-for name in ['remove', 'unlink', 'rmdir', 'mkdir', 'makedirs', 'listdir', 'stat', 'access', 'chdir', 'rename', 'replace']:
-    if hasattr(os, name):
-        setattr(os, name, restrict_file_op(getattr(os, name)))
 
-# shutil functions
-for name in ['rmtree', 'copy', 'copy2', 'copytree', 'move']:
-    if hasattr(shutil, name):
-        setattr(shutil, name, restrict_file_op(getattr(shutil, name)))
+async def reconcile_all() -> None:
+    rc, out = await _docker("ps", "--format", "{{.Names}}")
+    alive = set(out.split()) if rc == 0 else set()
+    cursor.execute("SELECT user_id, script_name, container FROM processes")
+    for uid, script, cname in cursor.fetchall():
+        if cname not in alive:
+            remove_process(uid, script)
 
-# Prevent external executions
-def forbidden(*args, **kwargs):
-    raise PermissionError("Execution of external commands or processes is not allowed")
 
-for name in ['call', 'check_call', 'check_output', 'run', 'Popen']:
-    if hasattr(subprocess, name):
-        setattr(subprocess, name, forbidden)
-
-os.system = forbidden
-os.popen = forbidden
-
-for name in ['execv', 'execve', 'execl', 'execle', 'spawnv', 'spawnve']:
-    if hasattr(os, name):
-        setattr(os, name, forbidden)
-
-# Run the user script
-runpy.run_path({script_base!r}, run_name='__main__')
-"""
-
-async def run_script(user_id: int, script_name: str, ignore_checkin: bool = False) -> bool:
-    if not ignore_checkin and not await check_daily_checkin(user_id):
-        await stop_all_scripts(user_id)
-        return False
-
+async def run_script(user_id: int, script_name: str) -> bool:
+    await prune_dead(user_id)
     processes = get_running_processes(user_id)
     if len(processes) >= MAX_PROCESSES:
         return False
@@ -328,121 +362,187 @@ async def run_script(user_id: int, script_name: str, ignore_checkin: bool = Fals
         return False
 
     user_dir = get_user_dir(user_id)
-    script_path = user_dir / script_name
-    if not script_path.is_file() or script_path.suffix.lower() != ".py":
+    script_path = resolve_in(user_dir, script_name)
+    if (
+        not script_path
+        or not script_path.is_file()
+        or script_path.suffix.lower() != ".py"
+        or _is_reserved(user_dir, script_path)
+    ):
         return False
 
-    python = await get_python_exec(user_id)
-    log_dir = user_dir / "logs"
-    log_dir.mkdir(exist_ok=True)
-    log_path = log_dir / f"{sanitize_filename(script_name)}.log"
+    rel = str(script_path.relative_to(user_dir))
+    get_logs_dir(user_id)
+    get_libs_dir(user_id)
+    safe_log = f"logs/{sanitize_filename(script_name)}.log"
+    cname = container_name(user_id, script_name)
 
-    script_dir = script_path.parent
-    script_base = script_path.name
+    # Удаляем возможный старый контейнер с таким же именем
+    await _docker("rm", "-f", cname)
 
-    env = os.environ.copy()
-    env['ALLOWED_DIR'] = str(user_dir.absolute())
-
-    wrapper_code = get_wrapper_code(script_base)
-
-    try:
-        with open(log_path, "w", encoding="utf-8", errors="replace") as f:
-            proc = subprocess.Popen(
-                [python, "-c", wrapper_code],
-                cwd=str(script_dir),
-                env=env,
-                stdout=f,
-                stderr=subprocess.STDOUT,
-            )
-        add_process(user_id, script_name, proc.pid)
-        asyncio.create_task(monitor_process(proc.pid, user_id))
-        return True
-    except Exception as e:
-        logger.error(f"run_script error {user_id} {script_name}: {e}")
+    inner_cmd = (
+        f"python {shlex.quote(rel)} > {shlex.quote(safe_log)} 2>&1"
+    )
+    rc, out = await _docker(
+        "run", "-d", "--name", cname,
+        "--restart", "unless-stopped",
+        "--memory", CONTAINER_MEM, "--memory-swap", CONTAINER_MEM,
+        "--cpus", CONTAINER_CPUS, "--pids-limit", str(CONTAINER_PIDS),
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--tmpfs", "/tmp:size=64m",
+        "-e", f"PYTHONPATH={LIBS_MOUNT}",
+        "-e", "PYTHONDONTWRITEBYTECODE=1",
+        "-e", "HOME=/data",
+        "-v", f"{user_dir}:/data",
+        "-w", "/data",
+        DOCKER_IMAGE,
+        "sh", "-c", inner_cmd,
+    )
+    if rc != 0:
+        logger.error("docker run failed (%s): %s", cname, out[:500])
         return False
+    add_process(user_id, script_name, cname)
+    return True
 
-async def restart_all_scripts():
-    cursor.execute("SELECT DISTINCT user_id FROM processes")
-    user_ids = [row[0] for row in cursor.fetchall()]
-    for user_id in user_ids:
-        processes = get_running_processes(user_id)
-        for script_name in list(processes.keys()):
-            remove_process(user_id, script_name)  # Очистка старых PID
-            if await run_script(user_id, script_name, ignore_checkin=True):  # Игнорируем checkin при рестарте
-                logger.info(f"Restarted {script_name} for {user_id}")
-            else:
-                logger.warning(f"Failed to restart {script_name} for {user_id}")
 
-async def stop_script(user_id: int, script_name: str):
+async def stop_script(user_id: int, script_name: str) -> None:
     processes = get_running_processes(user_id)
-    pid = processes.get(script_name)
-    if pid:
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            pass
-        remove_process(user_id, script_name)
+    cname = processes.get(script_name) or container_name(user_id, script_name)
+    await _docker("rm", "-f", cname)
+    remove_process(user_id, script_name)
 
-async def install_library(user_id: int, lib_name: str, bot: Bot):
-    if not await check_daily_checkin(user_id):
-        await bot.send_message(user_id, "<b>❌ Доступ истёк. Нажмите 'Продлить' раз в день.</b>")
+
+async def stop_all_scripts(user_id: int) -> None:
+    for script_name in list(get_running_processes(user_id)):
+        await stop_script(user_id, script_name)
+
+
+# ── Библиотеки (pip --target в контейнере) ──────────
+async def install_library(user_id: int, lib_name: str, bot: Bot) -> None:
+    lib_name = lib_name.strip()
+    if not _valid_pkg(lib_name):
+        await bot.send_message(user_id, "<b>❌ Недопустимое имя пакета.</b>")
         return
-
-    pip = await get_pip_exec(user_id)
+    user_dir = get_user_dir(user_id)
+    get_libs_dir(user_id)
     try:
-        proc = await asyncio.create_subprocess_exec(
-            pip, "install", lib_name,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+        rc, out = await _docker(
+            "run", "--rm", "--network", "bridge",
+            "--memory", CONTAINER_MEM, "--cpus", CONTAINER_CPUS,
+            "-v", f"{user_dir}:/data", "-w", "/data",
+            DOCKER_IMAGE,
+            "pip", "install", "--no-cache-dir", "--target", LIBS_MOUNT, lib_name,
         )
-        stdout, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            err = stderr.decode(errors="replace")
-            await bot.send_message(user_id, f"<b>❌ Ошибка установки {html.escape(lib_name)}</b>\n{html.escape(err[:2000])}")
+        if rc != 0:
+            await bot.send_message(
+                user_id,
+                f"<b>❌ Ошибка установки {html.escape(lib_name)}</b>\n"
+                f"{html.escape(out[-2000:])}",
+            )
             return
-
-        size_after = get_user_dir_size(user_id)
-        if size_after > MAX_STORAGE:
-            await delete_library(user_id, lib_name.split('==')[0].strip())
-            await bot.send_message(user_id,
-                f"<b>⚠️ Лимит 50 МБ превышен после установки {html.escape(lib_name)}. Пакет удалён.</b>")
-        else:
-            await bot.send_message(user_id,
-                f"<b>✅ Установлено: {html.escape(lib_name)}</b>")
-    except Exception as e:
+        if get_libs_size(user_id) > MAX_LIB_STORAGE:
+            delete_library_sync(user_id, _pkg_base(lib_name))
+            await bot.send_message(
+                user_id,
+                f"<b>⚠️ Лимит {MAX_LIB_STORAGE_H} превышен после установки "
+                f"{html.escape(lib_name)}. Пакет удалён.</b>",
+            )
+            return
+        await bot.send_message(
+            user_id, f"<b>✅ Установлено: {html.escape(lib_name)}</b>"
+        )
+    except Exception as e:  # noqa: BLE001
         await bot.send_message(user_id, f"<b>❌ Ошибка: {html.escape(str(e))}</b>")
 
+
+def list_libraries_sync(user_id: int) -> List[str]:
+    libs_dir = get_libs_dir(user_id)
+    names = {}
+    for di in libs_dir.glob("*.dist-info"):
+        stem = di.name[: -len(".dist-info")]
+        name = stem.rpartition("-")[0] or stem
+        display = name.replace("_", "-")
+        if display.lower() in PROTECTED_LIBS:
+            continue
+        names[display.lower()] = display
+    return sorted(names.values())
+
+
 async def list_libraries(user_id: int) -> List[str]:
-    pip = await get_pip_exec(user_id)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            pip, "list", "--format=freeze",
-            stdout=asyncio.subprocess.PIPE
-        )
-        out, _ = await proc.communicate()
-        libs = [line.split('==')[0] for line in out.decode().splitlines() if '==' in line]
-        return [lib for lib in libs if lib.lower() not in PROTECTED_LIBS]
-    except:
-        return []
+    return list_libraries_sync(user_id)
 
-async def delete_library(user_id: int, lib_name: str):
-    if lib_name.lower() in PROTECTED_LIBS:
+
+def delete_library_sync(user_id: int, lib_name: str) -> bool:
+    libs_dir = get_libs_dir(user_id).resolve()
+    if not libs_dir.is_dir():
+        return False
+    target = _norm(lib_name)
+    removed = False
+    for di in list(libs_dir.glob("*.dist-info")):
+        stem = di.name[: -len(".dist-info")]
+        name = stem.rpartition("-")[0] or stem
+        if _norm(name) != target:
+            continue
+        record = di / "RECORD"
+        if record.exists():
+            try:
+                lines = record.read_text(errors="replace").splitlines()
+            except OSError:
+                lines = []
+            for line in lines:
+                rel = line.split(",")[0].strip()
+                if not rel:
+                    continue
+                fp = (libs_dir / rel).resolve()
+                if str(fp).startswith(str(libs_dir) + os.sep):
+                    try:
+                        if fp.is_file() or fp.is_symlink():
+                            fp.unlink()
+                    except OSError:
+                        pass
+        shutil.rmtree(di, ignore_errors=True)
+        removed = True
+    # чистим оставшиеся пустые каталоги
+    for d in sorted(libs_dir.rglob("*"), reverse=True):
+        if d.is_dir():
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+    return removed
+
+
+async def delete_library(user_id: int, lib_name: str) -> None:
+    base = _pkg_base(lib_name)
+    if base.lower() in PROTECTED_LIBS:
         raise ValueError("Защищённая библиотека")
-    pip = await get_pip_exec(user_id)
-    await asyncio.create_subprocess_exec(pip, "uninstall", "-y", lib_name,
-                                         stdout=asyncio.subprocess.DEVNULL,
-                                         stderr=asyncio.subprocess.DEVNULL)
+    if not _valid_pkg(base):
+        raise ValueError("Недопустимое имя библиотеки")
+    if not delete_library_sync(user_id, base):
+        raise RuntimeError("Библиотека не найдена")
 
+
+# ── ZIP ────────────────────────────────────
 async def handle_zip_upload(user_id: int, zip_path: Path, target_dir: Path) -> bool:
+    target_dir = target_dir.resolve()
     temp = BASE_DIR / f"tmp_unzip_{user_id}"
     try:
-        temp.mkdir(exist_ok=True)
+        if temp.exists():
+            shutil.rmtree(temp, ignore_errors=True)
+        temp.mkdir(parents=True, exist_ok=True)
+        temp_r = temp.resolve()
         with zipfile.ZipFile(zip_path) as z:
-            z.extractall(temp)
-        added_size = sum(f.stat().st_size for f in temp.rglob("*") if f.is_file())
-        if get_user_dir_size(user_id) + added_size > MAX_STORAGE:
+            for member in z.namelist():
+                dest = (temp_r / member).resolve()
+                if dest != temp_r and not str(dest).startswith(str(temp_r) + os.sep):
+                    return False
+            z.extractall(temp_r)
+        added = dir_size(temp_r)
+        if get_files_size(user_id) + added > MAX_FILE_STORAGE:
             return False
-        for item in temp.iterdir():
+        for item in temp_r.iterdir():
+            if item.name in RESERVED_TOP:
+                continue
             dst = target_dir / item.name
             if item.is_dir():
                 shutil.copytree(item, dst, dirs_exist_ok=True)
@@ -453,440 +553,508 @@ async def handle_zip_upload(user_id: int, zip_path: Path, target_dir: Path) -> b
         shutil.rmtree(temp, ignore_errors=True)
         zip_path.unlink(missing_ok=True)
 
-def generate_captcha_text(l=CAPTCHA_LENGTH) -> str:
-    return ''.join(random.choices(string.ascii_letters + string.digits, k=l))
 
-def generate_captcha_image(text: str) -> str:
+# ── Капча ─────────────────────────────────
+def generate_captcha_text(length: int = CAPTCHA_LENGTH) -> str:
+    return "".join(random.choices(string.ascii_letters + string.digits, k=length))
+
+
+def generate_captcha_image(text: str, user_id: int) -> Path:
     w = len(text) * 50
     h = 100
-    fig, ax = plt.subplots(figsize=(w/100, h/100))
+    fig, ax = plt.subplots(figsize=(w / 100, h / 100))
     ax.set_axis_off()
     ax.imshow(np.ones((h, w, 3)) * 0.95)
     for i, c in enumerate(text):
         x = i * 50 + 25 + random.uniform(-12, 12)
         y = 50 + random.uniform(-25, 25)
-        ax.text(x, y, c, fontsize=36 + random.randint(-8,8),
-                rotation=random.randint(-40,40), ha='center', va='center')
-    path = "cap.png"
-    plt.savefig(path, bbox_inches='tight', pad_inches=0, dpi=100)
-    plt.close()
+        ax.text(
+            x, y, c,
+            fontsize=36 + random.randint(-8, 8),
+            rotation=random.randint(-40, 40),
+            ha="center", va="center",
+        )
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    path = BASE_DIR / f"cap_{user_id}.png"
+    fig.savefig(path, bbox_inches="tight", pad_inches=0, dpi=100)
+    plt.close(fig)
     return path
 
-# ────────────────────────────────────────────────
-# Клавиатуры (улучшенные с эмодзи и структурой)
-# ────────────────────────────────────────────────
 
+# ── Клавиатуры ────────────────────────────
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="📁 Файлы", callback_data="files"),
-            InlineKeyboardButton(text="🚀 Скрипты", callback_data="scripts")
+            InlineKeyboardButton(text="📁 Файлы", callback_data="menu:files"),
+            InlineKeyboardButton(text="🚀 Скрипты", callback_data="menu:scripts"),
         ],
-        [
-            InlineKeyboardButton(text="📚 Библиотеки", callback_data="libraries"),
-            InlineKeyboardButton(text="🕒 Продлить доступ", callback_data="daily_checkin")
-        ],
+        [InlineKeyboardButton(text="📚 Библиотеки", callback_data="menu:libs")],
     ])
+
 
 def files_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="📤 Загрузить файл", callback_data="upload_file"),
-            InlineKeyboardButton(text="📂 Создать папку", callback_data="create_folder")
+            InlineKeyboardButton(text="📤 Загрузить файл", callback_data="files:upload"),
+            InlineKeyboardButton(text="📂 Создать папку", callback_data="files:mkdir"),
         ],
         [
-            InlineKeyboardButton(text="📋 Список файлов", callback_data="list_files"),
-            InlineKeyboardButton(text="🗑 Удалить все", callback_data="delete_all_files")
+            InlineKeyboardButton(text="📋 Список файлов", callback_data="files:list"),
+            InlineKeyboardButton(text="🗑 Удалить все", callback_data="files:delall"),
         ],
-        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="back_main")],
+        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu:main")],
     ])
+
 
 def scripts_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🚀 Запущенные скрипты", callback_data="running_scripts")],
-        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="back_main")],
+        [InlineKeyboardButton(text="🚀 Запущенные скрипты", callback_data="scripts:running")],
+        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu:main")],
     ])
+
 
 def libraries_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="📥 Установить", callback_data="install_lib"),
-            InlineKeyboardButton(text="📋 Список", callback_data="list_libs")
+            InlineKeyboardButton(text="📥 Установить", callback_data="libs:install"),
+            InlineKeyboardButton(text="📋 Список", callback_data="libs:list"),
         ],
-        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="back_main")],
+        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu:main")],
     ])
 
-async def safe_edit(msg: Message, text: str, kb=None):
+
+WELCOME = (
+    "<b>🌟 Добро пожаловать в бот-хостинг!</b>\n\n"
+    "Загружайте .py скрипты — каждый запускается в отдельном Docker-контейнере."
+)
+
+
+async def safe_edit(msg: Message, text: str, kb=None) -> None:
     try:
         await msg.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
     except TelegramBadRequest as e:
         if "not modified" not in str(e):
             raise
 
-# ────────────────────────────────────────────────
-# Хендлеры
-# ────────────────────────────────────────────────
 
+async def require_verified(c: CallbackQuery) -> bool:
+    if not is_verified(c.from_user.id):
+        await c.answer("❌ Сначала пройдите проверку: /start", show_alert=True)
+        return False
+    return True
+
+
+def _cached(cache: Dict[int, List[str]], user_id: int, data: str) -> Optional[str]:
+    try:
+        idx = int(data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        return None
+    items = cache.get(user_id, [])
+    if 0 <= idx < len(items):
+        return items[idx]
+    return None
+
+
+# ── Хендлеры ──────────────────────────────
 router = Router()
+
 
 @router.message(Command("start"))
 async def cmd_start(m: Message, state: FSMContext):
     user_id = m.from_user.id
     cursor.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,))
     is_new = cursor.fetchone() is None
-    cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+    cursor.execute(
+        "INSERT OR IGNORE INTO users (user_id, verified) VALUES (?, 0)",
+        (user_id,),
+    )
     conn.commit()
 
     if is_new:
-        await m.answer("<b>Сервак создаётся, ждите...</b>")
+        await m.answer("<b>Сервер создаётся, ждите...</b>")
 
-    try:
-        await get_venv_dir(user_id)  # создаём venv если нет
-    except Exception as e:
-        await m.answer(f"<b>Ошибка инициализации окружения</b>\n{html.escape(str(e))[:800]}")
-        return
+    get_user_dir(user_id)
+    get_libs_dir(user_id)
+    get_logs_dir(user_id)
 
-    if await check_daily_checkin(user_id):
-        await m.answer(
-            "<b>🌟 Добро пожаловать в бот-хостинг!</b>\n\nНажимайте 'Продлить доступ' раз в день (сброс в 00:00), иначе скрипты остановятся.",
-            reply_markup=main_menu()
-        )
+    if is_verified(user_id):
+        await m.answer(WELCOME, reply_markup=main_menu())
         return
 
     cap_text = generate_captcha_text()
-    await state.set_data({"captcha": cap_text})
-    path = generate_captcha_image(cap_text)
-    await m.answer_photo(
-        FSInputFile(path),
-        caption="<b>Введите текст с картинки:</b>",
-        parse_mode=ParseMode.HTML
-    )
-    os.remove(path)
     await state.set_state(Form.captcha)
+    await state.update_data(captcha=cap_text)
+    path = generate_captcha_image(cap_text, user_id)
+    try:
+        await m.answer_photo(
+            FSInputFile(path),
+            caption="<b>Введите текст с картинки:</b>",
+            parse_mode=ParseMode.HTML,
+        )
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
 
 @router.message(Form.captcha)
 async def check_captcha(m: Message, state: FSMContext):
     data = await state.get_data()
-    if m.text.strip().lower() == data.get("captcha", "").lower():
-        update_last_checkin(m.from_user.id)
+    if (m.text or "").strip().lower() == data.get("captcha", "").lower():
+        set_verified(m.from_user.id)
         await state.clear()
-        await m.answer(
-            "<b>🌟 Добро пожаловать в бот-хостинг!</b>\n\nНажимайте 'Продлить доступ' раз в день (сброс в 00:00), иначе скрипты остановятся.",
-            reply_markup=main_menu()
-        )
+        await m.answer(WELCOME, reply_markup=main_menu())
     else:
         await m.answer("<b>❌ Неправильно. Попробуйте снова.</b>")
 
-@router.callback_query(F.data == "daily_checkin")
-async def cb_daily_checkin(c: CallbackQuery):
-    user_id = c.from_user.id
-    if await check_daily_checkin(user_id):
-        await c.answer("✅ Уже продлено на сегодня!")
-    else:
-        update_last_checkin(user_id)
-        await c.answer("✅ Доступ продлён на 24 часа!")
-        await safe_edit(c.message, c.message.text, main_menu())  # Refresh
 
-# ─── Файлы ───────────────────────────────────────
+@router.callback_query(F.data == "menu:main")
+async def cb_back_main(c: CallbackQuery):
+    if not await require_verified(c):
+        return
+    await safe_edit(c.message, "<b>🌟 Главное меню</b>", main_menu())
+    await c.answer()
 
-@router.callback_query(F.data == "files")
+
+# ─── Файлы ───────────────────────────────
+@router.callback_query(F.data == "menu:files")
 async def cb_files(c: CallbackQuery):
-    if not await check_daily_checkin(c.from_user.id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
     await safe_edit(c.message, "<b>📁 Управление файлами</b>", files_menu_kb())
     await c.answer()
 
-@router.callback_query(F.data == "upload_file")
+
+@router.callback_query(F.data == "files:upload")
 async def cb_upload(c: CallbackQuery, state: FSMContext):
-    if not await check_daily_checkin(c.from_user.id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
-    await c.message.answer("<b>📤 Отправьте файл или ZIP-архив (общий лимит 50 МБ)</b>")
+    await c.message.answer(
+        f"<b>📤 Отправьте файл или ZIP-архив (лимит {MAX_FILE_STORAGE_H})</b>"
+    )
     await state.set_state(Form.upload_file)
     await c.answer()
+
 
 @router.message(Form.upload_file, F.document)
 async def handle_upload(m: Message, state: FSMContext):
     user_id = m.from_user.id
-    if not await check_daily_checkin(user_id):
-        await m.answer("<b>❌ Доступ истёк! Нажмите 'Продлить доступ'.</b>")
+    if not is_verified(user_id):
+        await m.answer("<b>❌ Сначала пройдите проверку: /start</b>")
         await state.clear()
         return
     doc = m.document
-    temp = BASE_DIR / f"tmp_{user_id}_{doc.file_name or 'file'}"
-
+    safe_name = sanitize_filename(os.path.basename(doc.file_name or "file"))
+    temp = BASE_DIR / f"tmp_{user_id}_{safe_name}"
     try:
         file_info = await m.bot.get_file(doc.file_id)
         await m.bot.download(file_info, temp)
         size = temp.stat().st_size
-
-        if get_user_dir_size(user_id) + size > MAX_STORAGE:
-            await m.answer("<b>❌ Лимит хранилища 50 МБ превышен!</b>")
+        if get_files_size(user_id) + size > MAX_FILE_STORAGE:
+            await m.answer(f"<b>❌ Лимит хранилища {MAX_FILE_STORAGE_H} превышен!</b>")
             return
-
         user_dir = get_user_dir(user_id)
-
         if doc.file_name and doc.file_name.lower().endswith(".zip"):
             if await handle_zip_upload(user_id, temp, user_dir):
                 await m.answer("<b>✅ ZIP-архив успешно распакован!</b>")
             else:
-                await m.answer("<b>❌ Распаковка ZIP превысит лимит 50 МБ!</b>")
+                await m.answer(
+                    f"<b>❌ Не удалось распаковать (лимит {MAX_FILE_STORAGE_H} "
+                    "или небезопасный архив)!</b>"
+                )
         else:
-            target = user_dir / (doc.file_name or "unnamed_file")
-            shutil.move(temp, target)
+            target = user_dir / (safe_name or "unnamed_file")
+            shutil.move(str(temp), str(target))
             await m.answer("<b>✅ Файл успешно загружен!</b>")
-
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         await m.answer(f"<b>❌ Ошибка загрузки:</b> {html.escape(str(e))[:1000]}")
     finally:
-        temp.unlink(missing_ok=True)
+        Path(temp).unlink(missing_ok=True)
         await state.clear()
 
-@router.callback_query(F.data == "create_folder")
+
+@router.callback_query(F.data == "files:mkdir")
 async def cb_create_folder(c: CallbackQuery, state: FSMContext):
-    if not await check_daily_checkin(c.from_user.id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
-    await c.message.answer("<b>📂 Введите имя папки (можно с подпапками, например: folder/subfolder):</b>")
+    await c.message.answer("<b>📂 Введите имя папки (можно folder/subfolder):</b>")
     await state.set_state(Form.create_folder)
     await c.answer()
+
 
 @router.message(Form.create_folder)
 async def handle_create_folder(m: Message, state: FSMContext):
     user_id = m.from_user.id
-    if not await check_daily_checkin(user_id):
-        await m.answer("<b>❌ Доступ истёк! Нажмите 'Продлить доступ'.</b>")
+    if not is_verified(user_id):
+        await m.answer("<b>❌ Сначала пройдите проверку: /start</b>")
         await state.clear()
         return
-    folder_name = m.text.strip()
+    folder_name = (m.text or "").strip()
+    new_dir = resolve_in(get_user_dir(user_id), folder_name)
+    if not folder_name or new_dir is None or new_dir.name in RESERVED_TOP:
+        await m.answer("<b>❌ Недопустимое имя папки.</b>")
+        await state.clear()
+        return
     try:
-        new_dir = get_user_dir(user_id) / folder_name
         new_dir.mkdir(parents=True, exist_ok=True)
         await m.answer(f"<b>✅ Папка '{html.escape(folder_name)}' создана!</b>")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         await m.answer(f"<b>❌ Ошибка создания папки:</b> {html.escape(str(e))}")
     await state.clear()
 
-@router.callback_query(F.data == "list_files")
+
+@router.callback_query(F.data == "files:list")
 async def cb_list_files(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
+    user_id = c.from_user.id
     files = list_files(user_id)
+    _file_cache[user_id] = files
     if not files:
         await safe_edit(c.message, "<b>📁 У вас нет файлов.</b>", files_menu_kb())
         await c.answer("Нет файлов.")
         return
-
     kb = []
-    for f in files:
-        row = [InlineKeyboardButton(text=f"📄 {f}", callback_data=f"view_file_{f}")]
-        if f.endswith('.py'):
-            row.append(InlineKeyboardButton(text="🚀 Запустить", callback_data=f"run_{f}"))
-        row.append(InlineKeyboardButton(text="🗑 Удалить", callback_data=f"delete_{f}"))
+    for i, f in enumerate(files):
+        row = [InlineKeyboardButton(text=f"📄 {f}"[:60], callback_data=f"file:view:{i}")]
+        if f.lower().endswith(".py"):
+            row.append(InlineKeyboardButton(text="🚀", callback_data=f"file:run:{i}"))
+        row.append(InlineKeyboardButton(text="🗑", callback_data=f"file:del:{i}"))
         kb.append(row)
-    kb.append([InlineKeyboardButton(text="🔙 Назад в файлы", callback_data="files")])
-
-    await safe_edit(c.message, "<b>📋 Ваш список файлов:</b>", InlineKeyboardMarkup(inline_keyboard=kb))
+    kb.append([InlineKeyboardButton(text="🔙 Назад", callback_data="menu:files")])
+    await safe_edit(
+        c.message, "<b>📋 Ваш список файлов:</b>",
+        InlineKeyboardMarkup(inline_keyboard=kb),
+    )
     await c.answer()
 
-@router.callback_query(F.data.startswith("delete_"))
-async def cb_delete_file(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
-        return
-    filename = c.data[7:]
-    delete_file(user_id, filename)
-    await c.answer(f"✅ Файл '{filename}' удалён!")
-    await cb_list_files(c)
 
-@router.callback_query(F.data == "delete_all_files")
-async def cb_delete_all_files(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
-        return
-    delete_all_user_files(user_id)
-    await c.answer("✅ Все файлы удалены!")
-    await cb_files(c)
-
-@router.callback_query(F.data.startswith("view_file_"))
+@router.callback_query(F.data.startswith("file:view:"))
 async def cb_view_file(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
-    filename = c.data[10:]
-    path = get_user_dir(user_id) / filename
-    if path.exists():
+    user_id = c.from_user.id
+    name = _cached(_file_cache, user_id, c.data)
+    if not name:
+        await c.answer("❌ Список устарел, откройте заново.", show_alert=True)
+        return
+    path = resolve_in(get_user_dir(user_id), name)
+    if path and path.is_file():
         await c.message.answer_document(FSInputFile(path))
     else:
         await c.answer("❌ Файл не найден!", show_alert=True)
     await c.answer()
 
-# ─── Скрипты ─────────────────────────────────────
 
-@router.callback_query(F.data == "scripts")
+@router.callback_query(F.data.startswith("file:run:"))
+async def cb_run_script(c: CallbackQuery):
+    if not await require_verified(c):
+        return
+    user_id = c.from_user.id
+    name = _cached(_file_cache, user_id, c.data)
+    if not name:
+        await c.answer("❌ Список устарел.", show_alert=True)
+        return
+    await c.answer("⏳ Запуск...")
+    if await run_script(user_id, name):
+        await c.message.answer(f"<b>✅ Скрипт '{html.escape(name)}' запущен!</b>")
+    else:
+        await c.message.answer("<b>❌ Не удалось запустить скрипт!</b>")
+
+
+@router.callback_query(F.data.startswith("file:del:"))
+async def cb_delete_file(c: CallbackQuery):
+    if not await require_verified(c):
+        return
+    user_id = c.from_user.id
+    name = _cached(_file_cache, user_id, c.data)
+    if not name:
+        await c.answer("❌ Список устарел.", show_alert=True)
+        return
+    delete_file(user_id, name)
+    await c.answer(f"✅ Файл '{name}' удалён!")
+    await cb_list_files(c)
+
+
+@router.callback_query(F.data == "files:delall")
+async def cb_delete_all_files(c: CallbackQuery):
+    if not await require_verified(c):
+        return
+    delete_all_user_files(c.from_user.id)
+    await c.answer("✅ Все файлы удалены!")
+    await cb_files(c)
+
+
+# ─── Скрипты ────────────────────────────
+@router.callback_query(F.data == "menu:scripts")
 async def cb_scripts(c: CallbackQuery):
-    if not await check_daily_checkin(c.from_user.id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
     await safe_edit(c.message, "<b>🚀 Управление скриптами</b>", scripts_menu_kb())
     await c.answer()
 
-@router.callback_query(F.data == "running_scripts")
+
+@router.callback_query(F.data == "scripts:running")
 async def cb_running_scripts(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
-    processes = get_running_processes(user_id)
-    if not processes:
+    user_id = c.from_user.id
+    await prune_dead(user_id)
+    names = list(get_running_processes(user_id))
+    _run_cache[user_id] = names
+    if not names:
         await safe_edit(c.message, "<b>🚀 Нет запущенных скриптов.</b>", scripts_menu_kb())
         await c.answer("Нет запущенных скриптов.")
         return
-
     kb = []
-    for script in processes:
+    for i, script in enumerate(names):
         kb.append([
-            InlineKeyboardButton(text=f"🛑 Остановить {script}", callback_data=f"stop_{script}"),
-            InlineKeyboardButton(text="📜 Просмотреть логи", callback_data=f"log_{script}")
+            InlineKeyboardButton(text=f"🛑 {script}"[:55], callback_data=f"script:stop:{i}"),
+            InlineKeyboardButton(text="📜 Логи", callback_data=f"script:log:{i}"),
         ])
-    kb.append([InlineKeyboardButton(text="🔙 Назад в скрипты", callback_data="scripts")])
-
-    await safe_edit(c.message, "<b>🚀 Запущенные скрипты:</b>", InlineKeyboardMarkup(inline_keyboard=kb))
+    kb.append([InlineKeyboardButton(text="🔙 Назад", callback_data="menu:scripts")])
+    await safe_edit(
+        c.message, "<b>🚀 Запущенные скрипты:</b>",
+        InlineKeyboardMarkup(inline_keyboard=kb),
+    )
     await c.answer()
 
-@router.callback_query(F.data.startswith("run_"))
-async def cb_run_script(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
-        return
-    script = c.data[4:]
-    if await run_script(user_id, script):
-        await c.answer(f"✅ Скрипт '{script}' запущен!")
-    else:
-        await c.answer("❌ Не удалось запустить скрипт!", show_alert=True)
-    await cb_list_files(c)
 
-@router.callback_query(F.data.startswith("stop_"))
+@router.callback_query(F.data.startswith("script:stop:"))
 async def cb_stop_script(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
-    script = c.data[5:]
+    user_id = c.from_user.id
+    script = _cached(_run_cache, user_id, c.data)
+    if not script:
+        await c.answer("❌ Список устарел.", show_alert=True)
+        return
     await stop_script(user_id, script)
     await c.answer(f"✅ Скрипт '{script}' остановлен!")
     await cb_running_scripts(c)
 
-@router.callback_query(F.data.startswith("log_"))
+
+@router.callback_query(F.data.startswith("script:log:"))
 async def cb_view_log(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
-    script = c.data[4:]
-    log_path = get_user_dir(user_id) / "logs" / f"{sanitize_filename(script)}.log"
+    user_id = c.from_user.id
+    script = _cached(_run_cache, user_id, c.data)
+    if not script:
+        await c.answer("❌ Список устарел.", show_alert=True)
+        return
+    log_path = get_logs_dir(user_id) / f"{sanitize_filename(script)}.log"
     if log_path.exists():
-        with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
         if content:
-            await c.message.answer(f"<b>📜 Логи скрипта '{script}':</b>\n<pre>{html.escape(content)}</pre>", parse_mode=ParseMode.HTML)
+            content = content[-3500:]
+            await c.message.answer(
+                f"<b>📜 Логи '{html.escape(script)}':</b>\n"
+                f"<pre>{html.escape(content)}</pre>",
+                parse_mode=ParseMode.HTML,
+            )
         else:
-            await c.message.answer(f"<b>📜 Логи для '{script}' пусты.</b>")
+            await c.message.answer(f"<b>📜 Логи '{html.escape(script)}' пусты.</b>")
     else:
         await c.answer("❌ Логи не найдены!", show_alert=True)
     await c.answer()
 
-# ─── Библиотеки ──────────────────────────────────
 
-@router.callback_query(F.data == "libraries")
+# ─── Библиотеки ──────────────────────────
+@router.callback_query(F.data == "menu:libs")
 async def cb_libraries(c: CallbackQuery):
-    if not await check_daily_checkin(c.from_user.id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
     await safe_edit(c.message, "<b>📚 Управление библиотеками</b>", libraries_menu_kb())
     await c.answer()
 
-@router.callback_query(F.data == "install_lib")
+
+@router.callback_query(F.data == "libs:install")
 async def cb_install_lib(c: CallbackQuery, state: FSMContext):
-    if not await check_daily_checkin(c.from_user.id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
-    await c.message.answer("<b>📥 Введите имя библиотеки для установки (например: aiogram==2.25.2):</b>")
+    await c.message.answer(
+        "<b>📥 Введите имя библиотеки (например: requests==2.31.0):</b>"
+    )
     await state.set_state(Form.install_lib)
     await c.answer()
+
 
 @router.message(Form.install_lib)
 async def handle_install_lib(m: Message, state: FSMContext):
     user_id = m.from_user.id
-    if not await check_daily_checkin(user_id):
-        await m.answer("<b>❌ Доступ истёк! Нажмите 'Продлить доступ'.</b>")
+    if not is_verified(user_id):
+        await m.answer("<b>❌ Сначала пройдите проверку: /start</b>")
         await state.clear()
         return
-    lib = m.text.strip()
+    lib = (m.text or "").strip()
     await m.answer(f"<b>⏳ Установка '{html.escape(lib)}' начата...</b>")
     asyncio.create_task(install_library(user_id, lib, m.bot))
     await state.clear()
 
-@router.callback_query(F.data == "list_libs")
+
+@router.callback_query(F.data == "libs:list")
 async def cb_list_libs(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
+    user_id = c.from_user.id
     libs = await list_libraries(user_id)
+    _lib_cache[user_id] = libs
     if not libs:
         await safe_edit(c.message, "<b>📚 Нет установленных библиотек.</b>", libraries_menu_kb())
         await c.answer("Нет библиотек.")
         return
-
     kb = []
-    for lib in libs:
+    for i, lib in enumerate(libs):
         kb.append([
-            InlineKeyboardButton(text=f"📦 {lib}", callback_data=f"view_lib_{lib}"),
-            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"delete_lib_{lib}")
+            InlineKeyboardButton(text=f"📦 {lib}"[:55], callback_data=f"lib:noop:{i}"),
+            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"lib:del:{i}"),
         ])
-    kb.append([InlineKeyboardButton(text="🔙 Назад в библиотеки", callback_data="libraries")])
-
-    await safe_edit(c.message, "<b>📋 Установленные библиотеки:</b>", InlineKeyboardMarkup(inline_keyboard=kb))
+    kb.append([InlineKeyboardButton(text="🔙 Назад", callback_data="menu:libs")])
+    await safe_edit(
+        c.message, "<b>📋 Установленные библиотеки:</b>",
+        InlineKeyboardMarkup(inline_keyboard=kb),
+    )
     await c.answer()
 
-@router.callback_query(F.data.startswith("delete_lib_"))
+
+@router.callback_query(F.data.startswith("lib:del:"))
 async def cb_delete_lib(c: CallbackQuery):
-    user_id = c.from_user.id
-    if not await check_daily_checkin(user_id):
-        await c.answer("❌ Доступ истёк! Нажмите 'Продлить доступ'.", show_alert=True)
+    if not await require_verified(c):
         return
-    lib = c.data[11:]
+    user_id = c.from_user.id
+    lib = _cached(_lib_cache, user_id, c.data)
+    if not lib:
+        await c.answer("❌ Список устарел.", show_alert=True)
+        return
+    await c.answer("⏳ Удаляю...")
     try:
         await delete_library(user_id, lib)
-        await c.answer(f"✅ Библиотека '{lib}' удалена!")
-    except Exception as e:
-        await c.answer(f"❌ Ошибка удаления: {str(e)}", show_alert=True)
+        await c.message.answer(f"<b>✅ Библиотека '{html.escape(lib)}' удалена!</b>")
+    except Exception as e:  # noqa: BLE001
+        await c.message.answer(f"<b>❌ Ошибка удаления:</b> {html.escape(str(e))}")
     await cb_list_libs(c)
 
-@router.callback_query(F.data.startswith("view_lib_"))
+
+@router.callback_query(F.data.startswith("lib:noop:"))
 async def cb_view_lib(c: CallbackQuery):
-    lib = c.data[9:]
-    await c.answer(f"Просмотр деталей '{lib}' не реализован в текущей версии.", show_alert=True)
+    await c.answer("Подробности недоступны.", show_alert=False)
 
-@router.callback_query(F.data == "back_main")
-async def cb_back_main(c: CallbackQuery):
-    await safe_edit(c.message, "<b>🌟 Главное меню</b>", main_menu())
-    await c.answer()
 
+# ── Запуск ───────────────────────────────
 async def main():
+    await ensure_docker()
+    await reconcile_all()
     bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
-    await restart_all_scripts()  # Автоматический перезапуск скриптов при старте бота
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
