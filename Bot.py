@@ -177,6 +177,64 @@ def get_pip_path(venv_dir: Path) -> Optional[Path]:
     return None
 
 
+async def _pip_works(python_path: Path) -> bool:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            str(python_path), "-m", "pip", "--version",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _ensure_pip(python_path: Path) -> bool:
+    """Гарантирует наличие pip внутри venv.
+
+    В slim-образах `python -m venv` часто создаёт окружение без pip.
+    Сначала пробуем ensurepip, затем — запасной вариант через get-pip.py.
+    Возвращает True, если `python -m pip` работает.
+    """
+    if await _pip_works(python_path):
+        return True
+    # 1) ensurepip
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            str(python_path), "-m", "ensurepip", "--upgrade",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+    except Exception:  # noqa: BLE001
+        pass
+    if await _pip_works(python_path):
+        return True
+    # 2) get-pip.py (если ensurepip недоступен)
+    try:
+        import tempfile
+        import urllib.request
+
+        tmp = tempfile.mkdtemp()
+        getpip = os.path.join(tmp, "get-pip.py")
+        await asyncio.to_thread(
+            urllib.request.urlretrieve,
+            "https://bootstrap.pypa.io/get-pip.py",
+            getpip,
+        )
+        proc = await asyncio.create_subprocess_exec(
+            str(python_path), getpip, "--no-warn-script-location",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        shutil.rmtree(tmp, ignore_errors=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return await _pip_works(python_path)
+
+
 async def ensure_venv(user_id: int) -> Path:
     venv_dir = get_venv_dir_path(user_id)
     lock = _venv_locks.setdefault(user_id, asyncio.Lock())
@@ -191,18 +249,12 @@ async def ensure_venv(user_id: int) -> Path:
                 raise RuntimeError("Не удалось создать виртуальное окружение")
 
             python_path = get_python_path(venv_dir)
-            if get_pip_path(venv_dir) is None:
-                proc = await asyncio.create_subprocess_exec(
-                    str(python_path), "-m", "ensurepip",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await proc.communicate()
-            pip_path = get_pip_path(venv_dir)
-            if pip_path is not None:
+            # Надёжно поднимаем pip внутри venv (в slim-образах
+            # он может отсутствовать по умолчанию).
+            if await _ensure_pip(python_path):
                 # Обновляем pip ТОЛЬКО один раз — при создании venv.
                 proc = await asyncio.create_subprocess_exec(
-                    str(pip_path), "install", "--upgrade",
+                    str(python_path), "-m", "pip", "install", "--upgrade",
                     "pip", "setuptools", "wheel",
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
@@ -225,6 +277,21 @@ async def get_pip_exec(user_id: int) -> str:
     if path is None:
         raise RuntimeError("pip не найден в venv")
     return str(path.absolute())
+
+
+async def get_pip_cmd(user_id: int) -> List[str]:
+    """Команда для запуска pip внутри venv пользователя.
+
+    Использует `python -m pip`, что работает даже без bin/pip,
+    если модуль pip установлен.
+    """
+    venv_dir = await ensure_venv(user_id)
+    python_path = get_python_path(venv_dir)
+    if python_path is None:
+        raise RuntimeError("Python не найден в venv")
+    if not await _ensure_pip(python_path):
+        raise RuntimeError("Не удалось установить pip в venv")
+    return [str(python_path.absolute()), "-m", "pip"]
 
 
 # ── Размеры / файлы ───────────────────────────
@@ -609,9 +676,9 @@ async def install_library(user_id: int, lib_name: str, bot: Bot) -> None:
         )
         return
     try:
-        pip = await get_pip_exec(user_id)
+        pip = await get_pip_cmd(user_id)
         proc = await asyncio.create_subprocess_exec(
-            pip, "install", "--no-input", "--no-cache-dir", lib_name,
+            *pip, "install", "--no-input", "--no-cache-dir", lib_name,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -646,9 +713,9 @@ async def install_library(user_id: int, lib_name: str, bot: Bot) -> None:
 
 async def list_libraries(user_id: int) -> List[str]:
     try:
-        pip = await get_pip_exec(user_id)
+        pip = await get_pip_cmd(user_id)
         proc = await asyncio.create_subprocess_exec(
-            pip, "list", "--format=freeze",
+            *pip, "list", "--format=freeze",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -669,9 +736,9 @@ async def delete_library(user_id: int, lib_name: str) -> None:
         raise ValueError("Защищённая библиотека")
     if not _valid_pkg(base):
         raise ValueError("Недопустимое имя библиотеки")
-    pip = await get_pip_exec(user_id)
+    pip = await get_pip_cmd(user_id)
     proc = await asyncio.create_subprocess_exec(
-        pip, "uninstall", "-y", base,
+        *pip, "uninstall", "-y", base,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -868,7 +935,7 @@ async def cb_back_main(c: CallbackQuery):
     await c.answer()
 
 
-# ─── Файлы ───────────────────────────────
+# ─── Файлы ──���────────────────────────────
 @router.callback_query(F.data == "menu:files")
 async def cb_files(c: CallbackQuery):
     if not await require_verified(c):
