@@ -1,15 +1,15 @@
 
 
 import asyncio
+import hashlib
 import html
+import platform
 import logging
 import os
 import re
+import shlex
 import shutil
-import signal
 import subprocess
-import sys
-import platform
 import zipfile
 from pathlib import Path
 import sqlite3
@@ -22,8 +22,6 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
-import psutil
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -52,15 +50,19 @@ TOKEN = os.environ["A"]
 BASE_DIR = Path("user_dirs").absolute()
 DB_FILE = "users.db"
 
+DOCKER_IMAGE = os.environ.get("USER_IMAGE", "python:3.12-slim")
+DOCKER_STATIC_VERSION = os.environ.get("DOCKER_VERSION", "27.3.1")
+CONTAINER_MEM = os.environ.get("USER_MEM", "256m")
+CONTAINER_CPUS = os.environ.get("USER_CPUS", "0.5")
+CONTAINER_PIDS = int(os.environ.get("USER_PIDS", "128"))
+
 MAX_PROCESSES = 1                      # одновременно запущенных скриптов на юзера
 MAX_FILE_STORAGE = 100 * 1024 * 1024   # лимит пользовательских файлов
-MAX_VENV_STORAGE = 500 * 1024 * 1024   # лимит на установленные библиотеки
+MAX_LIB_STORAGE = 500 * 1024 * 1024    # лимит на установленные библиотеки
 CAPTCHA_LENGTH = 8
 PROTECTED_LIBS = {"pip", "setuptools", "wheel", "packaging"}
 
-MEM_LIMIT_BYTES = 256 * 1024 * 1024    # RLIMIT_AS для скрипта
-CPU_LIMIT_PERCENT = 90                 # мягкий лимит CPU (мониторинг)
-NPROC_LIMIT = 64                       # макс процессов/потоков у скрипта
+LIBS_MOUNT = "/data/.libs"
 
 PKG_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._+\-]*(\[[A-Za-z0-9,._\-]+\])?"
@@ -77,7 +79,7 @@ def human_size(n: float) -> str:
 
 
 MAX_FILE_STORAGE_H = human_size(MAX_FILE_STORAGE)
-MAX_VENV_STORAGE_H = human_size(MAX_VENV_STORAGE)
+MAX_LIB_STORAGE_H = human_size(MAX_LIB_STORAGE)
 
 # ── База данных ────────────────────────────────
 conn = sqlite3.connect(DB_FILE, check_same_thread=False)
@@ -95,7 +97,7 @@ cursor.execute(
     """
     CREATE TABLE IF NOT EXISTS processes (
         user_id INTEGER,
-        process_id INTEGER,
+        container TEXT,
         script_name TEXT,
         PRIMARY KEY (user_id, script_name)
     )
@@ -104,7 +106,6 @@ cursor.execute(
 conn.commit()
 
 
-# ── Состояния ───────────────────────────────
 class Form(StatesGroup):
     captcha = State()
     upload_file = State()
@@ -112,28 +113,16 @@ class Form(StatesGroup):
     install_lib = State()
 
 
-# ── Кэши для индексных callback'ов ────────────────
 _file_cache: Dict[int, List[str]] = {}
 _lib_cache: Dict[int, List[str]] = {}
 _run_cache: Dict[int, List[str]] = {}
-_venv_locks: Dict[int, asyncio.Lock] = {}
 
 
-# ── Каталоги ───────────────────────────────
+# ── Каталоги ────────────────────────────────
 def get_user_dir(user_id: int) -> Path:
     d = BASE_DIR / str(user_id)
     d.mkdir(parents=True, exist_ok=True)
     return d.absolute()
-
-
-def get_files_dir(user_id: int) -> Path:
-    d = get_user_dir(user_id) / "files"
-    d.mkdir(parents=True, exist_ok=True)
-    return d.absolute()
-
-
-def get_venv_dir_path(user_id: int) -> Path:
-    return (get_user_dir(user_id) / "venv").absolute()
 
 
 def get_logs_dir(user_id: int) -> Path:
@@ -142,8 +131,16 @@ def get_logs_dir(user_id: int) -> Path:
     return d.absolute()
 
 
+def get_libs_dir(user_id: int) -> Path:
+    d = get_user_dir(user_id) / ".libs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d.absolute()
+
+
+RESERVED_TOP = (".libs", "logs")
+
+
 def resolve_in(base: Path, rel: str) -> Optional[Path]:
-    """Безопасно разрешает относительный путь внутри base."""
     base = base.resolve()
     try:
         target = (base / rel).resolve()
@@ -154,80 +151,13 @@ def resolve_in(base: Path, rel: str) -> Optional[Path]:
     return None
 
 
-# ── venv ────────────────────────────────────
-def get_python_path(venv_dir: Path) -> Optional[Path]:
-    if platform.system() == "Windows":
-        p = venv_dir / "Scripts" / "python.exe"
-        return p if p.exists() else None
-    for name in ("python", "python3"):
-        p = venv_dir / "bin" / name
-        if p.exists():
-            return p
-    return None
+def _is_reserved(user_dir: Path, path: Path) -> bool:
+    try:
+        return path.relative_to(user_dir).parts[0] in RESERVED_TOP
+    except (ValueError, IndexError):
+        return False
 
 
-def get_pip_path(venv_dir: Path) -> Optional[Path]:
-    if platform.system() == "Windows":
-        p = venv_dir / "Scripts" / "pip.exe"
-        return p if p.exists() else None
-    for name in ("pip", "pip3"):
-        p = venv_dir / "bin" / name
-        if p.exists():
-            return p
-    return None
-
-
-async def ensure_venv(user_id: int) -> Path:
-    venv_dir = get_venv_dir_path(user_id)
-    lock = _venv_locks.setdefault(user_id, asyncio.Lock())
-    async with lock:
-        if get_python_path(venv_dir) is None:
-            venv_dir.mkdir(parents=True, exist_ok=True)
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-m", "venv", str(venv_dir)
-            )
-            await proc.communicate()
-            if proc.returncode != 0 or get_python_path(venv_dir) is None:
-                raise RuntimeError("Не удалось создать виртуальное окружение")
-
-            python_path = get_python_path(venv_dir)
-            if get_pip_path(venv_dir) is None:
-                proc = await asyncio.create_subprocess_exec(
-                    str(python_path), "-m", "ensurepip",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await proc.communicate()
-            pip_path = get_pip_path(venv_dir)
-            if pip_path is not None:
-                # Обновляем pip ТОЛЬКО один раз — при создании venv.
-                proc = await asyncio.create_subprocess_exec(
-                    str(pip_path), "install", "--upgrade",
-                    "pip", "setuptools", "wheel",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await proc.communicate()
-    return venv_dir
-
-
-async def get_python_exec(user_id: int) -> str:
-    venv_dir = await ensure_venv(user_id)
-    path = get_python_path(venv_dir)
-    if path is None:
-        raise RuntimeError("Python не найден в venv")
-    return str(path.absolute())
-
-
-async def get_pip_exec(user_id: int) -> str:
-    venv_dir = await ensure_venv(user_id)
-    path = get_pip_path(venv_dir)
-    if path is None:
-        raise RuntimeError("pip не найден в venv")
-    return str(path.absolute())
-
-
-# ── Размеры / файлы ───────────────────────────
 def dir_size(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -242,51 +172,62 @@ def dir_size(path: Path) -> int:
 
 
 def get_files_size(user_id: int) -> int:
-    return dir_size(get_files_dir(user_id))
+    fd = get_user_dir(user_id)
+    total = 0
+    for p in fd.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink() and not _is_reserved(fd, p):
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
 
 
-def get_venv_size(user_id: int) -> int:
-    return dir_size(get_venv_dir_path(user_id))
+def get_libs_size(user_id: int) -> int:
+    return dir_size(get_libs_dir(user_id))
 
 
 def list_files(user_id: int) -> List[str]:
-    fd = get_files_dir(user_id)
-    return sorted(
-        str(p.relative_to(fd))
-        for p in fd.rglob("*")
-        if p.is_file()
-    )
+    fd = get_user_dir(user_id)
+    out = []
+    for p in fd.rglob("*"):
+        if p.is_file() and not _is_reserved(fd, p):
+            out.append(str(p.relative_to(fd)))
+    return sorted(out)
 
 
 def delete_file(user_id: int, rel_path: str) -> None:
-    t = resolve_in(get_files_dir(user_id), rel_path)
-    if t and t.is_file():
+    fd = get_user_dir(user_id)
+    t = resolve_in(fd, rel_path)
+    if t and t.is_file() and not _is_reserved(fd, t):
         t.unlink(missing_ok=True)
 
 
 def delete_all_user_files(user_id: int) -> None:
-    fd = get_files_dir(user_id)
+    fd = get_user_dir(user_id)
     for item in fd.iterdir():
+        if item.name in RESERVED_TOP:
+            continue
         if item.is_dir():
             shutil.rmtree(item, ignore_errors=True)
         else:
             item.unlink(missing_ok=True)
 
 
-# ── Процессы ───────────────────────────────
-def get_running_processes(user_id: int) -> Dict[str, int]:
+# ── Процессы (DB) ───────────────────────────
+def get_running_processes(user_id: int) -> Dict[str, str]:
     cursor.execute(
-        "SELECT script_name, process_id FROM processes WHERE user_id = ?",
+        "SELECT script_name, container FROM processes WHERE user_id = ?",
         (user_id,),
     )
     return {row[0]: row[1] for row in cursor.fetchall()}
 
 
-def add_process(user_id: int, script_name: str, pid: int) -> None:
+def add_process(user_id: int, script_name: str, container: str) -> None:
     cursor.execute(
-        "INSERT OR REPLACE INTO processes (user_id, process_id, script_name) "
+        "INSERT OR REPLACE INTO processes (user_id, container, script_name) "
         "VALUES (?,?,?)",
-        (user_id, pid, script_name),
+        (user_id, container, script_name),
     )
     conn.commit()
 
@@ -301,6 +242,11 @@ def remove_process(user_id: int, script_name: str) -> None:
 
 def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "_", name)
+
+
+def container_name(user_id: int, script_name: str) -> str:
+    h = hashlib.sha1(script_name.encode("utf-8")).hexdigest()[:12]
+    return f"us_{user_id}_{h}"
 
 
 def is_verified(user_id: int) -> bool:
@@ -318,239 +264,188 @@ def set_verified(user_id: int) -> None:
     conn.commit()
 
 
+def _pkg_base(name: str) -> str:
+    return re.split(r"[<>=!~\[]", name, 1)[0].strip()
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", _pkg_base(name)).lower()
+
+
 def _valid_pkg(name: str) -> bool:
     if not name or name[0] == "-":
         return False
-    if any(ch in name for ch in " \t\n\r;&|`$<>()"):
-        # разрешаем только < > в спецификаторах версий — см. regex ниже
-        pass
     return PKG_RE.fullmatch(name) is not None
 
 
-def _kill(pid: int) -> None:
-    try:
-        if platform.system() != "Windows":
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGTERM)
-    except OSError:
+# ── Docker ──────────────────────────────────
+async def _docker(*args: str) -> tuple:
+    proc = await asyncio.create_subprocess_exec(
+        "docker", *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    out, _ = await proc.communicate()
+    return proc.returncode, out.decode(errors="replace")
+
+
+def _install_docker_blocking() -> None:
+    """Скачивает статические бинарники Docker (docker + dockerd + containerd +
+    runc и пр.) и кладёт их в /usr/local/bin. Выполняется в отдельном
+    потоке (блокирующий ввод/вывод).
+    """
+    import tarfile
+    import tempfile
+    import urllib.request
+
+    arch_map = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+        "armv7l": "armhf",
+    }
+    machine = platform.machine().lower()
+    darch = arch_map.get(machine, "x86_64")
+    url = (
+        "https://download.docker.com/linux/static/stable/"
+        f"{darch}/docker-{DOCKER_STATIC_VERSION}.tgz"
+    )
+    logger.info("Скачивание Docker из %s", url)
+    with tempfile.TemporaryDirectory() as tmp:
+        tgz = os.path.join(tmp, "docker.tgz")
+        urllib.request.urlretrieve(url, tgz)
+        with tarfile.open(tgz) as tf:
+            tf.extractall(tmp)
+        src_dir = os.path.join(tmp, "docker")
+        dest = "/usr/local/bin"
+        os.makedirs(dest, exist_ok=True)
+        for fname in os.listdir(src_dir):
+            src = os.path.join(src_dir, fname)
+            dst = os.path.join(dest, fname)
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o755)
+    logger.info("Docker установлен в %s", "/usr/local/bin")
+
+
+async def install_docker() -> None:
+    await asyncio.to_thread(_install_docker_blocking)
+
+
+async def ensure_docker() -> None:
+    # Если CLI нет — скачиваем Docker-in-Docker самостоятельно.
+    if not shutil.which("docker") or not shutil.which("dockerd"):
+        logger.info("docker CLI не найден — устанавливаю...")
         try:
-            os.kill(pid, 9)
-        except OSError:
-            pass
+            await install_docker()
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"Не удалось скачать Docker: {e}") from e
+    docker_bin = shutil.which("docker")
+    dockerd_bin = shutil.which("dockerd")
+    if not docker_bin or not dockerd_bin:
+        raise RuntimeError("docker CLI не установлен")
 
-
-async def monitor_process(pid: int, user_id: int) -> None:
-    try:
-        p = psutil.Process(pid)
-        p.cpu_percent(None)  # прайминг
-        over = 0
-        while psutil.pid_exists(pid):
-            await asyncio.sleep(2)
+    started = False
+    for _ in range(60):
+        rc, _out = await _docker("info")
+        if rc == 0:
+            break
+        if not started:
+            logger.info("Запуск dockerd (Docker-in-Docker)...")
             try:
-                cpu = p.cpu_percent(None)
-                mem = p.memory_info().rss
-            except psutil.NoSuchProcess:
-                break
-            if mem > MEM_LIMIT_BYTES or cpu > CPU_LIMIT_PERCENT:
-                over += 1
-            else:
-                over = 0
-            if over >= 3:
-                logger.warning(
-                    "Process %s (user %s) exceeded limits: CPU %.0f%%, RAM %.1f MB",
-                    pid, user_id, cpu, mem / 1024 / 1024,
+                os.makedirs("/var/log", exist_ok=True)
+                subprocess.Popen(
+                    [dockerd_bin, "--host=unix:///var/run/docker.sock"],
+                    stdout=open("/tmp/dockerd.log", "ab"),
+                    stderr=subprocess.STDOUT,
                 )
-                _kill(pid)
-                break
-    except psutil.NoSuchProcess:
-        pass
-    except Exception as e:  # noqa: BLE001
-        logger.error("Monitor error for %s: %s", pid, e)
-    finally:
-        procs = get_running_processes(user_id)
-        name = next((s for s, pp in procs.items() if pp == pid), None)
-        if name:
-            remove_process(user_id, name)
-            logger.info("Removed process %s for %s (%s)", pid, user_id, name)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Не удалось запустить dockerd: %s", e)
+            started = True
+        await asyncio.sleep(2)
+    else:
+        raise RuntimeError(
+            "Docker daemon недоступен (запускайте контейнер с --privileged)"
+        )
+    logger.info("Скачивание базового образа %s...", DOCKER_IMAGE)
+    rc, out = await _docker("pull", DOCKER_IMAGE)
+    if rc != 0:
+        logger.warning("Не удалось скачать образ: %s", out[:500])
 
 
-# ── Песочница для пользовательских скриптов ──────────
-WRAPPER_TEMPLATE = r'''
-import os, sys, io, builtins, shutil, subprocess, runpy
-
-ALLOWED = os.path.realpath(os.environ["ALLOWED_DIR"])
-try:
-    os.chdir(ALLOWED)
-except Exception:
-    pass
-
-def _inside(path):
-    try:
-        rp = os.path.realpath(os.fspath(path))
-    except Exception:
-        return False
-    return rp == ALLOWED or rp.startswith(ALLOWED + os.sep)
-
-def _deny(path):
-    raise PermissionError("Доступ запрещён вне рабочего каталога: %r" % (path,))
-
-_real_open = builtins.open
-def _safe_open(file, mode="r", *a, **k):
-    if any(c in mode for c in ("w", "a", "x", "+")) and not _inside(file):
-        _deny(file)
-    return _real_open(file, mode, *a, **k)
-builtins.open = _safe_open
-io.open = _safe_open
-
-def _guard(func, argcount=1):
-    def wrapper(*args, **kwargs):
-        for p in args[:argcount]:
-            if isinstance(p, (str, bytes, os.PathLike)) and not _inside(p):
-                _deny(p)
-        return func(*args, **kwargs)
-    return wrapper
-
-for _n in ("remove", "unlink", "rmdir", "mkdir", "makedirs", "rename",
-           "replace", "chmod", "chown", "truncate", "symlink", "link",
-           "removedirs"):
-    if hasattr(os, _n):
-        setattr(os, _n, _guard(getattr(os, _n), 2))
-
-_real_os_open = os.open
-def _safe_os_open(path, flags, *a, **k):
-    _wr = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
-    if (flags & _wr) and not _inside(path):
-        _deny(path)
-    return _real_os_open(path, flags, *a, **k)
-os.open = _safe_os_open
-
-for _n in ("rmtree", "move", "copy", "copy2", "copytree", "copyfile"):
-    if hasattr(shutil, _n):
-        setattr(shutil, _n, _guard(getattr(shutil, _n), 2))
-
-def _forbidden(*a, **k):
-    raise PermissionError("Запуск внешних процессов запрещён")
-
-for _n in ("call", "check_call", "check_output", "run", "Popen",
-           "getoutput", "getstatusoutput"):
-    if hasattr(subprocess, _n):
-        setattr(subprocess, _n, _forbidden)
-
-for _n in ("system", "popen", "execv", "execve", "execvp", "execvpe",
-           "execl", "execle", "execlp", "spawnv", "spawnve", "spawnl",
-           "spawnle", "spawnlp", "fork", "forkpty", "posix_spawn",
-           "posix_spawnp", "forkpty"):
-    if hasattr(os, _n):
-        setattr(os, _n, _forbidden)
-
-# Блокируем ctypes (обход всех ограничений через libc)
-import importlib.abc
-_BLOCKED = {"ctypes", "_ctypes"}
-class _Blocker(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.split(".")[0] in _BLOCKED:
-            raise ImportError("Импорт модуля %r запрещён" % fullname)
-        return None
-sys.meta_path.insert(0, _Blocker())
-
-_target = os.path.join(ALLOWED, __SCRIPT_BASE__)
-runpy.run_path(_target, run_name="__main__")
-'''
+async def prune_dead(user_id: int) -> None:
+    rc, out = await _docker("ps", "--format", "{{.Names}}")
+    alive = set(out.split()) if rc == 0 else set()
+    for script, cname in list(get_running_processes(user_id).items()):
+        if cname not in alive:
+            remove_process(user_id, script)
 
 
-def _limits_preexec():
-    import resource
-
-    def apply():
-        for res, val in (
-            (getattr(resource, "RLIMIT_AS", None), MEM_LIMIT_BYTES),
-            (getattr(resource, "RLIMIT_NPROC", None), NPROC_LIMIT),
-            (getattr(resource, "RLIMIT_FSIZE", None), MAX_FILE_STORAGE),
-        ):
-            if res is not None:
-                try:
-                    resource.setrlimit(res, (val, val))
-                except (ValueError, OSError):
-                    pass
-        try:
-            os.setsid()
-        except OSError:
-            pass
-
-    return apply
+async def reconcile_all() -> None:
+    rc, out = await _docker("ps", "--format", "{{.Names}}")
+    alive = set(out.split()) if rc == 0 else set()
+    cursor.execute("SELECT user_id, script_name, container FROM processes")
+    for uid, script, cname in cursor.fetchall():
+        if cname not in alive:
+            remove_process(uid, script)
 
 
 async def run_script(user_id: int, script_name: str) -> bool:
+    await prune_dead(user_id)
     processes = get_running_processes(user_id)
     if len(processes) >= MAX_PROCESSES:
         return False
     if script_name in processes:
         return False
 
-    files_dir = get_files_dir(user_id)
-    script_path = resolve_in(files_dir, script_name)
+    user_dir = get_user_dir(user_id)
+    script_path = resolve_in(user_dir, script_name)
     if (
         not script_path
         or not script_path.is_file()
         or script_path.suffix.lower() != ".py"
+        or _is_reserved(user_dir, script_path)
     ):
         return False
 
-    try:
-        python = await get_python_exec(user_id)
-    except Exception as e:  # noqa: BLE001
-        logger.error("venv error %s: %s", user_id, e)
+    rel = str(script_path.relative_to(user_dir))
+    get_logs_dir(user_id)
+    get_libs_dir(user_id)
+    safe_log = f"logs/{sanitize_filename(script_name)}.log"
+    cname = container_name(user_id, script_name)
+
+    # Удаляем возможный старый контейнер с таким же именем
+    await _docker("rm", "-f", cname)
+
+    inner_cmd = (
+        f"python {shlex.quote(rel)} > {shlex.quote(safe_log)} 2>&1"
+    )
+    rc, out = await _docker(
+        "run", "-d", "--name", cname,
+        "--restart", "unless-stopped",
+        "--memory", CONTAINER_MEM, "--memory-swap", CONTAINER_MEM,
+        "--cpus", CONTAINER_CPUS, "--pids-limit", str(CONTAINER_PIDS),
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--tmpfs", "/tmp:size=64m",
+        "-e", f"PYTHONPATH={LIBS_MOUNT}",
+        "-e", "PYTHONDONTWRITEBYTECODE=1",
+        "-e", "HOME=/data",
+        "-v", f"{user_dir}:/data",
+        "-w", "/data",
+        DOCKER_IMAGE,
+        "sh", "-c", inner_cmd,
+    )
+    if rc != 0:
+        logger.error("docker run failed (%s): %s", cname, out[:500])
         return False
-
-    rel = str(script_path.relative_to(files_dir))
-    log_path = get_logs_dir(user_id) / f"{sanitize_filename(script_name)}.log"
-    wrapper_code = WRAPPER_TEMPLATE.replace("__SCRIPT_BASE__", repr(rel))
-
-    venv_dir = get_venv_dir_path(user_id)
-    bindir = "Scripts" if platform.system() == "Windows" else "bin"
-    # Минимальное окружение — без токена бота и прочих секретов!
-    env = {
-        "PATH": os.pathsep.join(
-            [str(venv_dir / bindir), "/usr/local/bin", "/usr/bin", "/bin"]
-        ),
-        "HOME": str(files_dir),
-        "TMPDIR": str(files_dir),
-        "ALLOWED_DIR": str(files_dir),
-        "VIRTUAL_ENV": str(venv_dir),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-    }
-    if platform.system() == "Windows":
-        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
-
-    preexec = _limits_preexec() if platform.system() != "Windows" else None
-
-    try:
-        f = open(log_path, "w", encoding="utf-8", errors="replace")
-        proc = subprocess.Popen(
-            [python, "-I", "-c", wrapper_code],
-            cwd=str(files_dir),
-            env=env,
-            stdout=f,
-            stderr=subprocess.STDOUT,
-            preexec_fn=preexec,
-            close_fds=True,
-        )
-        f.close()
-        add_process(user_id, script_name, proc.pid)
-        asyncio.create_task(monitor_process(proc.pid, user_id))
-        return True
-    except Exception as e:  # noqa: BLE001
-        logger.error("run_script error %s %s: %s", user_id, script_name, e)
-        return False
+    add_process(user_id, script_name, cname)
+    return True
 
 
 async def stop_script(user_id: int, script_name: str) -> None:
     processes = get_running_processes(user_id)
-    pid = processes.get(script_name)
-    if pid:
-        _kill(pid)
+    cname = processes.get(script_name) or container_name(user_id, script_name)
+    await _docker("rm", "-f", cname)
     remove_process(user_id, script_name)
 
 
@@ -559,59 +454,34 @@ async def stop_all_scripts(user_id: int) -> None:
         await stop_script(user_id, script_name)
 
 
-async def restart_all_scripts() -> None:
-    cursor.execute("SELECT DISTINCT user_id FROM processes")
-    user_ids = [row[0] for row in cursor.fetchall()]
-    for user_id in user_ids:
-        for script_name in list(get_running_processes(user_id)):
-            remove_process(user_id, script_name)  # ��истим старые PID
-            try:
-                if await run_script(user_id, script_name):
-                    logger.info("Restarted %s for %s", script_name, user_id)
-                else:
-                    logger.warning(
-                        "Failed to restart %s for %s", script_name, user_id
-                    )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("Restart error %s: %s", script_name, e)
-
-
-# ── Библиотеки ──────────────────────────────
-def _pkg_base(name: str) -> str:
-    return re.split(r"[<>=!~\[]", name, 1)[0].strip()
-
-
+# ── Библиотеки (pip --target в контейнере) ──────────
 async def install_library(user_id: int, lib_name: str, bot: Bot) -> None:
     lib_name = lib_name.strip()
     if not _valid_pkg(lib_name):
-        await bot.send_message(
-            user_id, "<b>❌ Недопустимое имя пакета.</b>"
-        )
+        await bot.send_message(user_id, "<b>❌ Недопустимое имя пакета.</b>")
         return
+    user_dir = get_user_dir(user_id)
+    get_libs_dir(user_id)
     try:
-        pip = await get_pip_exec(user_id)
-        proc = await asyncio.create_subprocess_exec(
-            pip, "install", "--no-input", "--no-cache-dir", lib_name,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        rc, out = await _docker(
+            "run", "--rm", "--network", "bridge",
+            "--memory", CONTAINER_MEM, "--cpus", CONTAINER_CPUS,
+            "-v", f"{user_dir}:/data", "-w", "/data",
+            DOCKER_IMAGE,
+            "pip", "install", "--no-cache-dir", "--target", LIBS_MOUNT, lib_name,
         )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            err = stderr.decode(errors="replace")
+        if rc != 0:
             await bot.send_message(
                 user_id,
                 f"<b>❌ Ошибка установки {html.escape(lib_name)}</b>\n"
-                f"{html.escape(err[:2000])}",
+                f"{html.escape(out[-2000:])}",
             )
             return
-        if get_venv_size(user_id) > MAX_VENV_STORAGE:
-            try:
-                await delete_library(user_id, _pkg_base(lib_name))
-            except Exception:  # noqa: BLE001
-                pass
+        if get_libs_size(user_id) > MAX_LIB_STORAGE:
+            delete_library_sync(user_id, _pkg_base(lib_name))
             await bot.send_message(
                 user_id,
-                f"<b>⚠️ Лимит {MAX_VENV_STORAGE_H} превышен после установки "
+                f"<b>⚠️ Лимит {MAX_LIB_STORAGE_H} превышен после установки "
                 f"{html.escape(lib_name)}. Пакет удалён.</b>",
             )
             return
@@ -619,28 +489,64 @@ async def install_library(user_id: int, lib_name: str, bot: Bot) -> None:
             user_id, f"<b>✅ Установлено: {html.escape(lib_name)}</b>"
         )
     except Exception as e:  # noqa: BLE001
-        await bot.send_message(
-            user_id, f"<b>❌ Ошибка: {html.escape(str(e))}</b>"
-        )
+        await bot.send_message(user_id, f"<b>❌ Ошибка: {html.escape(str(e))}</b>")
+
+
+def list_libraries_sync(user_id: int) -> List[str]:
+    libs_dir = get_libs_dir(user_id)
+    names = {}
+    for di in libs_dir.glob("*.dist-info"):
+        stem = di.name[: -len(".dist-info")]
+        name = stem.rpartition("-")[0] or stem
+        display = name.replace("_", "-")
+        if display.lower() in PROTECTED_LIBS:
+            continue
+        names[display.lower()] = display
+    return sorted(names.values())
 
 
 async def list_libraries(user_id: int) -> List[str]:
-    try:
-        pip = await get_pip_exec(user_id)
-        proc = await asyncio.create_subprocess_exec(
-            pip, "list", "--format=freeze",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        out, _ = await proc.communicate()
-        libs = [
-            line.split("==")[0]
-            for line in out.decode(errors="replace").splitlines()
-            if "==" in line
-        ]
-        return [lib for lib in libs if lib.lower() not in PROTECTED_LIBS]
-    except Exception:  # noqa: BLE001
-        return []
+    return list_libraries_sync(user_id)
+
+
+def delete_library_sync(user_id: int, lib_name: str) -> bool:
+    libs_dir = get_libs_dir(user_id).resolve()
+    if not libs_dir.is_dir():
+        return False
+    target = _norm(lib_name)
+    removed = False
+    for di in list(libs_dir.glob("*.dist-info")):
+        stem = di.name[: -len(".dist-info")]
+        name = stem.rpartition("-")[0] or stem
+        if _norm(name) != target:
+            continue
+        record = di / "RECORD"
+        if record.exists():
+            try:
+                lines = record.read_text(errors="replace").splitlines()
+            except OSError:
+                lines = []
+            for line in lines:
+                rel = line.split(",")[0].strip()
+                if not rel:
+                    continue
+                fp = (libs_dir / rel).resolve()
+                if str(fp).startswith(str(libs_dir) + os.sep):
+                    try:
+                        if fp.is_file() or fp.is_symlink():
+                            fp.unlink()
+                    except OSError:
+                        pass
+        shutil.rmtree(di, ignore_errors=True)
+        removed = True
+    # чистим оставшиеся пустые каталоги
+    for d in sorted(libs_dir.rglob("*"), reverse=True):
+        if d.is_dir():
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+    return removed
 
 
 async def delete_library(user_id: int, lib_name: str) -> None:
@@ -649,16 +555,8 @@ async def delete_library(user_id: int, lib_name: str) -> None:
         raise ValueError("Защищённая библиотека")
     if not _valid_pkg(base):
         raise ValueError("Недопустимое имя библиотеки")
-    pip = await get_pip_exec(user_id)
-    proc = await asyncio.create_subprocess_exec(
-        pip, "uninstall", "-y", base,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await proc.communicate()  # <-- главный фикс: ждём завершения
-    if proc.returncode != 0:
-        msg = (err or out).decode(errors="replace").strip()
-        raise RuntimeError(msg[:500] or "uninstall failed")
+    if not delete_library_sync(user_id, base):
+        raise RuntimeError("Библиотека не найдена")
 
 
 # ── ZIP ────────────────────────────────────
@@ -671,7 +569,6 @@ async def handle_zip_upload(user_id: int, zip_path: Path, target_dir: Path) -> b
         temp.mkdir(parents=True, exist_ok=True)
         temp_r = temp.resolve()
         with zipfile.ZipFile(zip_path) as z:
-            # Защита от zip-slip
             for member in z.namelist():
                 dest = (temp_r / member).resolve()
                 if dest != temp_r and not str(dest).startswith(str(temp_r) + os.sep):
@@ -681,6 +578,8 @@ async def handle_zip_upload(user_id: int, zip_path: Path, target_dir: Path) -> b
         if get_files_size(user_id) + added > MAX_FILE_STORAGE:
             return False
         for item in temp_r.iterdir():
+            if item.name in RESERVED_TOP:
+                continue
             dst = target_dir / item.name
             if item.is_dir():
                 shutil.copytree(item, dst, dirs_exist_ok=True)
@@ -763,7 +662,7 @@ def libraries_menu_kb() -> InlineKeyboardMarkup:
 
 WELCOME = (
     "<b>🌟 Добро пожаловать в бот-хостинг!</b>\n\n"
-    "Загружайте .py скрипты и запускайте их в изолированном окружении."
+    "Загружайте .py скрипты — каждый запускается в отдельном Docker-контейнере."
 )
 
 
@@ -780,6 +679,17 @@ async def require_verified(c: CallbackQuery) -> bool:
         await c.answer("❌ Сначала пройдите проверку: /start", show_alert=True)
         return False
     return True
+
+
+def _cached(cache: Dict[int, List[str]], user_id: int, data: str) -> Optional[str]:
+    try:
+        idx = int(data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        return None
+    items = cache.get(user_id, [])
+    if 0 <= idx < len(items):
+        return items[idx]
+    return None
 
 
 # ── Хендлеры ──────────────────────────────
@@ -800,13 +710,9 @@ async def cmd_start(m: Message, state: FSMContext):
     if is_new:
         await m.answer("<b>Сервер создаётся, ждите...</b>")
 
-    try:
-        await ensure_venv(user_id)
-    except Exception as e:  # noqa: BLE001
-        await m.answer(
-            f"<b>Ошибка инициализации окружения</b>\n{html.escape(str(e))[:800]}"
-        )
-        return
+    get_user_dir(user_id)
+    get_libs_dir(user_id)
+    get_logs_dir(user_id)
 
     if is_verified(user_id):
         await m.answer(WELCOME, reply_markup=main_menu())
@@ -885,9 +791,9 @@ async def handle_upload(m: Message, state: FSMContext):
         if get_files_size(user_id) + size > MAX_FILE_STORAGE:
             await m.answer(f"<b>❌ Лимит хранилища {MAX_FILE_STORAGE_H} превышен!</b>")
             return
-        files_dir = get_files_dir(user_id)
+        user_dir = get_user_dir(user_id)
         if doc.file_name and doc.file_name.lower().endswith(".zip"):
-            if await handle_zip_upload(user_id, temp, files_dir):
+            if await handle_zip_upload(user_id, temp, user_dir):
                 await m.answer("<b>✅ ZIP-архив успешно распакован!</b>")
             else:
                 await m.answer(
@@ -895,7 +801,7 @@ async def handle_upload(m: Message, state: FSMContext):
                     "или небезопасный архив)!</b>"
                 )
         else:
-            target = files_dir / (safe_name or "unnamed_file")
+            target = user_dir / (safe_name or "unnamed_file")
             shutil.move(str(temp), str(target))
             await m.answer("<b>✅ Файл успешно загружен!</b>")
     except Exception as e:  # noqa: BLE001
@@ -909,9 +815,7 @@ async def handle_upload(m: Message, state: FSMContext):
 async def cb_create_folder(c: CallbackQuery, state: FSMContext):
     if not await require_verified(c):
         return
-    await c.message.answer(
-        "<b>📂 Введите имя папки (можно folder/subfolder):</b>"
-    )
+    await c.message.answer("<b>📂 Введите имя папки (можно folder/subfolder):</b>")
     await state.set_state(Form.create_folder)
     await c.answer()
 
@@ -924,8 +828,8 @@ async def handle_create_folder(m: Message, state: FSMContext):
         await state.clear()
         return
     folder_name = (m.text or "").strip()
-    new_dir = resolve_in(get_files_dir(user_id), folder_name)
-    if not folder_name or new_dir is None:
+    new_dir = resolve_in(get_user_dir(user_id), folder_name)
+    if not folder_name or new_dir is None or new_dir.name in RESERVED_TOP:
         await m.answer("<b>❌ Недопустимое имя папки.</b>")
         await state.clear()
         return
@@ -963,17 +867,6 @@ async def cb_list_files(c: CallbackQuery):
     await c.answer()
 
 
-def _cached(cache: Dict[int, List[str]], user_id: int, data: str) -> Optional[str]:
-    try:
-        idx = int(data.rsplit(":", 1)[1])
-    except (ValueError, IndexError):
-        return None
-    items = cache.get(user_id, [])
-    if 0 <= idx < len(items):
-        return items[idx]
-    return None
-
-
 @router.callback_query(F.data.startswith("file:view:"))
 async def cb_view_file(c: CallbackQuery):
     if not await require_verified(c):
@@ -981,9 +874,9 @@ async def cb_view_file(c: CallbackQuery):
     user_id = c.from_user.id
     name = _cached(_file_cache, user_id, c.data)
     if not name:
-        await c.answer("❌ Список устарел, откройте список заново.", show_alert=True)
+        await c.answer("❌ Список устарел, откройте заново.", show_alert=True)
         return
-    path = resolve_in(get_files_dir(user_id), name)
+    path = resolve_in(get_user_dir(user_id), name)
     if path and path.is_file():
         await c.message.answer_document(FSInputFile(path))
     else:
@@ -1000,11 +893,11 @@ async def cb_run_script(c: CallbackQuery):
     if not name:
         await c.answer("❌ Список устарел.", show_alert=True)
         return
+    await c.answer("⏳ Запуск...")
     if await run_script(user_id, name):
-        await c.answer(f"✅ Скрипт '{name}' запущен!")
+        await c.message.answer(f"<b>✅ Скрипт '{html.escape(name)}' запущен!</b>")
     else:
-        await c.answer("❌ Не удалось запустить скрипт!", show_alert=True)
-    await cb_list_files(c)
+        await c.message.answer("<b>❌ Не удалось запустить скрипт!</b>")
 
 
 @router.callback_query(F.data.startswith("file:del:"))
@@ -1026,7 +919,7 @@ async def cb_delete_all_files(c: CallbackQuery):
     if not await require_verified(c):
         return
     delete_all_user_files(c.from_user.id)
-    await c.answer("✅ Все файлы удалены!")
+    await c.answer("✅ Вс�� файлы удалены!")
     await cb_files(c)
 
 
@@ -1044,6 +937,7 @@ async def cb_running_scripts(c: CallbackQuery):
     if not await require_verified(c):
         return
     user_id = c.from_user.id
+    await prune_dead(user_id)
     names = list(get_running_processes(user_id))
     _run_cache[user_id] = names
     if not names:
@@ -1119,7 +1013,7 @@ async def cb_install_lib(c: CallbackQuery, state: FSMContext):
     if not await require_verified(c):
         return
     await c.message.answer(
-        "<b>📥 Введите имя библиотеки (например: aiogram==3.4.1):</b>"
+        "<b>📥 Введите имя библиотеки (например: requests==2.31.0):</b>"
     )
     await state.set_state(Form.install_lib)
     await c.answer()
@@ -1188,10 +1082,11 @@ async def cb_view_lib(c: CallbackQuery):
 
 # ── Запуск ───────────────────────────────
 async def main():
+    await ensure_docker()
+    await reconcile_all()
     bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
-    await restart_all_scripts()
     try:
         await dp.start_polling(bot)
     finally:
