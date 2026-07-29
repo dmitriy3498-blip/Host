@@ -1,4 +1,8 @@
-
+import os
+import signal
+# === ОБРАБОТКА ЗОМБИ (добавлено) ===
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+# ======================================
 
 import asyncio
 import html
@@ -46,21 +50,21 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ── Конфигурация ───────────────────────────────────
+# ── Конфигурация (БЕЗ ОГРАНИЧЕНИЙ) ──────────────────
 TOKEN = os.environ["A"]
 
 BASE_DIR = Path("user_dirs").absolute()
 DB_FILE = "users.db"
 
-MAX_PROCESSES = 1                      # одновременно запущенных скриптов на юзера
-MAX_FILE_STORAGE = 100 * 1024 * 1024   # лимит пользовательских файлов
-MAX_VENV_STORAGE = 500 * 1024 * 1024   # лимит на установленные библиотеки
+MAX_PROCESSES = 999999                  # бесконечно
+MAX_FILE_STORAGE = 1024 * 1024 * 1024 * 1024  # 1 TB
+MAX_VENV_STORAGE = 1024 * 1024 * 1024 * 1024  # 1 TB
 CAPTCHA_LENGTH = 8
 PROTECTED_LIBS = {"pip", "setuptools", "wheel", "packaging"}
 
-MEM_LIMIT_BYTES = 256 * 1024 * 1024    # RLIMIT_AS для скрипта
-CPU_LIMIT_PERCENT = 90                 # мягкий лимит CPU (мониторинг)
-NPROC_LIMIT = 64                       # макс процессов/потоков у скрипта
+MEM_LIMIT_BYTES = 1024 * 1024 * 1024 * 1024  # 1 TB
+CPU_LIMIT_PERCENT = 9999
+NPROC_LIMIT = 999999
 
 PKG_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._+\-]*(\[[A-Za-z0-9,._\-]+\])?"
@@ -69,11 +73,11 @@ PKG_RE = re.compile(
 
 
 def human_size(n: float) -> str:
-    for unit in ("Б", "КБ", "МБ", "ГБ"):
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
         if n < 1024:
             return f"{n:.0f} {unit}"
         n /= 1024
-    return f"{n:.0f} ТБ"
+    return f"{n:.0f} ПБ"
 
 
 MAX_FILE_STORAGE_H = human_size(MAX_FILE_STORAGE)
@@ -112,7 +116,7 @@ class Form(StatesGroup):
     install_lib = State()
 
 
-# ── Кэши для индексных callback'ов ────────────────
+# ── Кэши ────────────────────────────────
 _file_cache: Dict[int, List[str]] = {}
 _lib_cache: Dict[int, List[str]] = {}
 _run_cache: Dict[int, List[str]] = {}
@@ -143,7 +147,6 @@ def get_logs_dir(user_id: int) -> Path:
 
 
 def resolve_in(base: Path, rel: str) -> Optional[Path]:
-    """Безопасно разрешает относительный путь внутри base."""
     base = base.resolve()
     try:
         target = (base / rel).resolve()
@@ -186,20 +189,13 @@ async def _pip_works(python_path: Path) -> bool:
         )
         await proc.communicate()
         return proc.returncode == 0
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
 async def _ensure_pip(python_path: Path) -> bool:
-    """Гарантирует наличие pip внутри venv.
-
-    В slim-образах `python -m venv` часто создаёт окружение без pip.
-    Сначала пробуем ensurepip, затем — запасной вариант через get-pip.py.
-    Возвращает True, если `python -m pip` работает.
-    """
     if await _pip_works(python_path):
         return True
-    # 1) ensurepip
     try:
         proc = await asyncio.create_subprocess_exec(
             str(python_path), "-m", "ensurepip", "--upgrade",
@@ -207,11 +203,10 @@ async def _ensure_pip(python_path: Path) -> bool:
             stderr=asyncio.subprocess.DEVNULL,
         )
         await proc.communicate()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     if await _pip_works(python_path):
         return True
-    # 2) get-pip.py (если ensurepip недоступен)
     try:
         import tempfile
         import urllib.request
@@ -230,7 +225,7 @@ async def _ensure_pip(python_path: Path) -> bool:
         )
         await proc.communicate()
         shutil.rmtree(tmp, ignore_errors=True)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return await _pip_works(python_path)
 
@@ -249,10 +244,7 @@ async def ensure_venv(user_id: int) -> Path:
                 raise RuntimeError("Не удалось создать виртуальное окружение")
 
             python_path = get_python_path(venv_dir)
-            # Надёжно поднимаем pip внутри venv (в slim-образах
-            # он может отсутствовать по умолчанию).
             if await _ensure_pip(python_path):
-                # Обновляем pip ТОЛЬКО один раз — при создании venv.
                 proc = await asyncio.create_subprocess_exec(
                     str(python_path), "-m", "pip", "install", "--upgrade",
                     "pip", "setuptools", "wheel",
@@ -271,20 +263,7 @@ async def get_python_exec(user_id: int) -> str:
     return str(path.absolute())
 
 
-async def get_pip_exec(user_id: int) -> str:
-    venv_dir = await ensure_venv(user_id)
-    path = get_pip_path(venv_dir)
-    if path is None:
-        raise RuntimeError("pip не найден в venv")
-    return str(path.absolute())
-
-
 async def get_pip_cmd(user_id: int) -> List[str]:
-    """Команда для запуска pip внутри venv пользователя.
-
-    Использует `python -m pip`, что работает даже без bin/pip,
-    если модуль pip установлен.
-    """
     venv_dir = await ensure_venv(user_id)
     python_path = get_python_path(venv_dir)
     if python_path is None:
@@ -294,7 +273,7 @@ async def get_pip_cmd(user_id: int) -> List[str]:
     return [str(python_path.absolute()), "-m", "pip"]
 
 
-# ── Размеры / файлы ───────────────────────────
+# ── Размеры ───────────────────────────
 def dir_size(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -367,19 +346,13 @@ def remove_process(user_id: int, script_name: str) -> None:
 
 
 def prune_dead_processes(user_id: int) -> None:
-    """Удаляет из БД записи о процессах, которых уже нет в системе.
-
-    Без этого «повисшая» строка (например после перезапуска бота или
-    аварийного завершения скрипта) навсегда занимала бы слот
-    MAX_PROCESSES и не давала запустить новый скрипт.
-    """
     for name, pid in list(get_running_processes(user_id).items()):
         alive = False
         try:
             alive = psutil.pid_exists(pid) and (
                 psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             alive = False
         if not alive:
             remove_process(user_id, name)
@@ -408,7 +381,6 @@ def _valid_pkg(name: str) -> bool:
     if not name or name[0] == "-":
         return False
     if any(ch in name for ch in " \t\n\r;&|`$<>()"):
-        # разрешаем только < > в спецификаторах версий — см. regex ниже
         pass
     return PKG_RE.fullmatch(name) is not None
 
@@ -426,147 +398,8 @@ def _kill(pid: int) -> None:
             pass
 
 
-async def monitor_process(pid: int, user_id: int) -> None:
-    try:
-        p = psutil.Process(pid)
-        p.cpu_percent(None)  # прайминг
-        over = 0
-        while psutil.pid_exists(pid):
-            await asyncio.sleep(2)
-            try:
-                cpu = p.cpu_percent(None)
-                mem = p.memory_info().rss
-            except psutil.NoSuchProcess:
-                break
-            if mem > MEM_LIMIT_BYTES or cpu > CPU_LIMIT_PERCENT:
-                over += 1
-            else:
-                over = 0
-            if over >= 3:
-                logger.warning(
-                    "Process %s (user %s) exceeded limits: CPU %.0f%%, RAM %.1f MB",
-                    pid, user_id, cpu, mem / 1024 / 1024,
-                )
-                _kill(pid)
-                break
-    except psutil.NoSuchProcess:
-        pass
-    except Exception as e:  # noqa: BLE001
-        logger.error("Monitor error for %s: %s", pid, e)
-    finally:
-        procs = get_running_processes(user_id)
-        name = next((s for s, pp in procs.items() if pp == pid), None)
-        if name:
-            remove_process(user_id, name)
-            logger.info("Removed process %s for %s (%s)", pid, user_id, name)
-
-
-# ── Песочница для пользовательских скриптов ──────────
-WRAPPER_TEMPLATE = r'''
-import os, sys, io, builtins, shutil, subprocess, runpy
-
-ALLOWED = os.path.realpath(os.environ["ALLOWED_DIR"])
-try:
-    os.chdir(ALLOWED)
-except Exception:
-    pass
-
-def _inside(path):
-    try:
-        rp = os.path.realpath(os.fspath(path))
-    except Exception:
-        return False
-    return rp == ALLOWED or rp.startswith(ALLOWED + os.sep)
-
-def _deny(path):
-    raise PermissionError("Доступ запрещён вне рабочего каталога: %r" % (path,))
-
-_real_open = builtins.open
-def _safe_open(file, mode="r", *a, **k):
-    if any(c in mode for c in ("w", "a", "x", "+")) and not _inside(file):
-        _deny(file)
-    return _real_open(file, mode, *a, **k)
-builtins.open = _safe_open
-io.open = _safe_open
-
-def _guard(func, argcount=1):
-    def wrapper(*args, **kwargs):
-        for p in args[:argcount]:
-            if isinstance(p, (str, bytes, os.PathLike)) and not _inside(p):
-                _deny(p)
-        return func(*args, **kwargs)
-    return wrapper
-
-for _n in ("remove", "unlink", "rmdir", "mkdir", "makedirs", "rename",
-           "replace", "chmod", "chown", "truncate", "symlink", "link",
-           "removedirs"):
-    if hasattr(os, _n):
-        setattr(os, _n, _guard(getattr(os, _n), 2))
-
-_real_os_open = os.open
-def _safe_os_open(path, flags, *a, **k):
-    _wr = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
-    if (flags & _wr) and not _inside(path):
-        _deny(path)
-    return _real_os_open(path, flags, *a, **k)
-os.open = _safe_os_open
-
-for _n in ("rmtree", "move", "copy", "copy2", "copytree", "copyfile"):
-    if hasattr(shutil, _n):
-        setattr(shutil, _n, _guard(getattr(shutil, _n), 2))
-
-def _forbidden(*a, **k):
-    raise PermissionError("Запуск внешних процессов запрещён")
-
-for _n in ("call", "check_call", "check_output", "run", "Popen",
-           "getoutput", "getstatusoutput"):
-    if hasattr(subprocess, _n):
-        setattr(subprocess, _n, _forbidden)
-
-for _n in ("system", "popen", "execv", "execve", "execvp", "execvpe",
-           "execl", "execle", "execlp", "spawnv", "spawnve", "spawnl",
-           "spawnle", "spawnlp", "fork", "forkpty", "posix_spawn",
-           "posix_spawnp", "forkpty"):
-    if hasattr(os, _n):
-        setattr(os, _n, _forbidden)
-
-# Блокируем ctypes (обход всех ограничений через libc)
-import importlib.abc
-_BLOCKED = {"ctypes", "_ctypes"}
-class _Blocker(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.split(".")[0] in _BLOCKED:
-            raise ImportError("Импорт модуля %r запрещён" % fullname)
-        return None
-sys.meta_path.insert(0, _Blocker())
-
-_target = os.path.join(ALLOWED, __SCRIPT_BASE__)
-runpy.run_path(_target, run_name="__main__")
-'''
-
-
-def _limits_preexec():
-    import resource
-
-    def apply():
-        for res, val in (
-            (getattr(resource, "RLIMIT_AS", None), MEM_LIMIT_BYTES),
-            (getattr(resource, "RLIMIT_NPROC", None), NPROC_LIMIT),
-            (getattr(resource, "RLIMIT_FSIZE", None), MAX_FILE_STORAGE),
-        ):
-            if res is not None:
-                try:
-                    resource.setrlimit(res, (val, val))
-                except (ValueError, OSError):
-                    pass
-        try:
-            os.setsid()
-        except OSError:
-            pass
-
-    return apply
-
-
+# ===== ПЕСОЧНИЦА ПОЛНОСТЬЮ УБРАНА =====
+# Скрипты запускаются напрямую
 async def run_script(user_id: int, script_name: str) -> bool:
     prune_dead_processes(user_id)
     processes = get_running_processes(user_id)
@@ -586,17 +419,14 @@ async def run_script(user_id: int, script_name: str) -> bool:
 
     try:
         python = await get_python_exec(user_id)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.error("venv error %s: %s", user_id, e)
         return False
 
-    rel = str(script_path.relative_to(files_dir))
     log_path = get_logs_dir(user_id) / f"{sanitize_filename(script_name)}.log"
-    wrapper_code = WRAPPER_TEMPLATE.replace("__SCRIPT_BASE__", repr(rel))
 
     venv_dir = get_venv_dir_path(user_id)
     bindir = "Scripts" if platform.system() == "Windows" else "bin"
-    # Минимальное окружение — без токена бота и прочих секретов!
     env = {
         "PATH": os.pathsep.join(
             [str(venv_dir / bindir), "/usr/local/bin", "/usr/bin", "/bin"]
@@ -611,24 +441,21 @@ async def run_script(user_id: int, script_name: str) -> bool:
     if platform.system() == "Windows":
         env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
 
-    preexec = _limits_preexec() if platform.system() != "Windows" else None
-
     try:
         f = open(log_path, "w", encoding="utf-8", errors="replace")
+        # ЗАПУСКАЕМ НАПРЯМУЮ, БЕЗ WRAPPER
         proc = subprocess.Popen(
-            [python, "-I", "-c", wrapper_code],
+            [python, str(script_path)],
             cwd=str(files_dir),
             env=env,
             stdout=f,
             stderr=subprocess.STDOUT,
-            preexec_fn=preexec,
             close_fds=True,
         )
         f.close()
         add_process(user_id, script_name, proc.pid)
-        asyncio.create_task(monitor_process(proc.pid, user_id))
         return True
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.error("run_script error %s %s: %s", user_id, script_name, e)
         return False
 
@@ -651,7 +478,7 @@ async def restart_all_scripts() -> None:
     user_ids = [row[0] for row in cursor.fetchall()]
     for user_id in user_ids:
         for script_name in list(get_running_processes(user_id)):
-            remove_process(user_id, script_name)  # ��истим старые PID
+            remove_process(user_id, script_name)
             try:
                 if await run_script(user_id, script_name):
                     logger.info("Restarted %s for %s", script_name, user_id)
@@ -659,7 +486,7 @@ async def restart_all_scripts() -> None:
                     logger.warning(
                         "Failed to restart %s for %s", script_name, user_id
                     )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning("Restart error %s: %s", script_name, e)
 
 
@@ -691,21 +518,10 @@ async def install_library(user_id: int, lib_name: str, bot: Bot) -> None:
                 f"{html.escape(err[:2000])}",
             )
             return
-        if get_venv_size(user_id) > MAX_VENV_STORAGE:
-            try:
-                await delete_library(user_id, _pkg_base(lib_name))
-            except Exception:  # noqa: BLE001
-                pass
-            await bot.send_message(
-                user_id,
-                f"<b>⚠️ Лимит {MAX_VENV_STORAGE_H} превышен после установки "
-                f"{html.escape(lib_name)}. Пакет удалён.</b>",
-            )
-            return
         await bot.send_message(
             user_id, f"<b>✅ Установлено: {html.escape(lib_name)}</b>"
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         await bot.send_message(
             user_id, f"<b>❌ Ошибка: {html.escape(str(e))}</b>"
         )
@@ -726,7 +542,7 @@ async def list_libraries(user_id: int) -> List[str]:
             if "==" in line
         ]
         return [lib for lib in libs if lib.lower() not in PROTECTED_LIBS]
-    except Exception:  # noqa: BLE001
+    except Exception:
         return []
 
 
@@ -742,7 +558,7 @@ async def delete_library(user_id: int, lib_name: str) -> None:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out, err = await proc.communicate()  # <-- главный фикс: ждём завершения
+    out, err = await proc.communicate()
     if proc.returncode != 0:
         msg = (err or out).decode(errors="replace").strip()
         raise RuntimeError(msg[:500] or "uninstall failed")
@@ -758,7 +574,6 @@ async def handle_zip_upload(user_id: int, zip_path: Path, target_dir: Path) -> b
         temp.mkdir(parents=True, exist_ok=True)
         temp_r = temp.resolve()
         with zipfile.ZipFile(zip_path) as z:
-            # Защита от zip-slip
             for member in z.namelist():
                 dest = (temp_r / member).resolve()
                 if dest != temp_r and not str(dest).startswith(str(temp_r) + os.sep):
@@ -884,36 +699,10 @@ async def cmd_start(m: Message, state: FSMContext):
     )
     conn.commit()
 
-    if is_new:
-        await m.answer("<b>Сервер создаётся, ждите...</b>")
-
-    try:
-        await ensure_venv(user_id)
-    except Exception as e:  # noqa: BLE001
-        await m.answer(
-            f"<b>Ошибка инициализации окружения</b>\n{html.escape(str(e))[:800]}"
-        )
-        return
-
-    if is_verified(user_id):
-        await m.answer(WELCOME, reply_markup=main_menu())
-        return
-
-    cap_text = generate_captcha_text()
-    await state.set_state(Form.captcha)
-    await state.update_data(captcha=cap_text)
-    path = generate_captcha_image(cap_text, user_id)
-    try:
-        await m.answer_photo(
-            FSInputFile(path),
-            caption="<b>Введите текст с картинки:</b>",
-            parse_mode=ParseMode.HTML,
-        )
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    # ===== АВТОВЕРИФИКАЦИЯ =====
+    set_verified(user_id)
+    await m.answer(WELCOME, reply_markup=main_menu())
+    return
 
 
 @router.message(Form.captcha)
@@ -935,7 +724,7 @@ async def cb_back_main(c: CallbackQuery):
     await c.answer()
 
 
-# ─── Файлы ──���────────────────────────────
+# ─── Файлы ─────────────────────────────────
 @router.callback_query(F.data == "menu:files")
 async def cb_files(c: CallbackQuery):
     if not await require_verified(c):
@@ -985,7 +774,7 @@ async def handle_upload(m: Message, state: FSMContext):
             target = files_dir / (safe_name or "unnamed_file")
             shutil.move(str(temp), str(target))
             await m.answer("<b>✅ Файл успешно загружен!</b>")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         await m.answer(f"<b>❌ Ошибка загрузки:</b> {html.escape(str(e))[:1000]}")
     finally:
         Path(temp).unlink(missing_ok=True)
@@ -1019,7 +808,7 @@ async def handle_create_folder(m: Message, state: FSMContext):
     try:
         new_dir.mkdir(parents=True, exist_ok=True)
         await m.answer(f"<b>✅ Папка '{html.escape(folder_name)}' создана!</b>")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         await m.answer(f"<b>❌ Ошибка создания папки:</b> {html.escape(str(e))}")
     await state.clear()
 
@@ -1117,7 +906,7 @@ async def cb_delete_all_files(c: CallbackQuery):
     await cb_files(c)
 
 
-# ─── Скрипты ────────────────────────────
+# ─── Скрипты ──────────────────────────────
 @router.callback_query(F.data == "menu:scripts")
 async def cb_scripts(c: CallbackQuery):
     if not await require_verified(c):
@@ -1181,7 +970,7 @@ async def cb_view_log(c: CallbackQuery):
         if content:
             content = content[-3500:]
             await c.message.answer(
-                f"<b>�� Логи '{html.escape(script)}':</b>\n"
+                f"<b>📜 Логи '{html.escape(script)}':</b>\n"
                 f"<pre>{html.escape(content)}</pre>",
                 parse_mode=ParseMode.HTML,
             )
@@ -1263,7 +1052,7 @@ async def cb_delete_lib(c: CallbackQuery):
     try:
         await delete_library(user_id, lib)
         await c.message.answer(f"<b>✅ Библиотека '{html.escape(lib)}' удалена!</b>")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         await c.message.answer(f"<b>❌ Ошибка удаления:</b> {html.escape(str(e))}")
     await cb_list_libs(c)
 
